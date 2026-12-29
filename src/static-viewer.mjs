@@ -211,6 +211,13 @@ export async function startStaticViewerServer({
 
   const signalStats = enableLocalSignal ? attachLocalWsSignal(server) : null;
 
+  // Open tabs and other shares keep their connections, and close() would wait for them forever
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host === 'localhost' ? '127.0.0.1' : host, resolve);
@@ -227,7 +234,10 @@ export async function startStaticViewerServer({
     signalUrl,
     signalStats,
     close() {
-      return new Promise((resolve) => server.close(() => resolve()));
+      return new Promise((resolve) => {
+        server.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+      });
     },
   };
 }

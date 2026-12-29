@@ -11,6 +11,14 @@
   if (window.parent === window) return;
   window.__p2pWsShimInstalled = true;
 
+  // When the browser restarts sw.js it forgets which link each page belongs to, and asks
+  navigator.serviceWorker?.addEventListener('message', (ev) => {
+    if (ev.data?.type !== 'REQUEST_BRIDGE_PORT') return;
+    let shell = window;
+    while (!shell.__p2p && shell !== shell.parent) shell = shell.parent;
+    if (shell.__p2p) ev.source.postMessage({ type: 'PAGE_OF', link: shell.__p2p.id });
+  });
+
   const NativeWebSocket = window.WebSocket;
 
   class P2PWebSocket extends EventTarget {

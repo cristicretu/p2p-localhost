@@ -13,14 +13,19 @@
  *  8. Live WebSocket echo (text + binary) works through the injected ws-shim over WebRTC.
  *  9. Signaling carries ONLY encrypted SDP (~KB), 0 bytes of HTTP payloads.
  * 10. Manual zero-relay copy/paste SDP mode works completely offline (0 signaling, 0 STUN).
- * 11. Live public internet MQTT-over-WSS zero-server signaling works end-to-end.
+ * 11. Several links open in one browser each keep to their own server, also after the worker restarts.
+ * 12. The CLI shares a server that listens on localhost (::1 on a Mac), finds a free viewer port, and stops with a guest connected.
+ * 13. Live public internet MQTT-over-WSS zero-server signaling works end-to-end.
  */
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { chromium } from 'playwright-core';
 import { startDemoServer } from '../demo/server.mjs';
 import { startStaticViewerServer } from '../src/static-viewer.mjs';
@@ -523,12 +528,173 @@ async function runMultiPeerAnd502Test(browser) {
   }
 }
 
+/** Two people's links open in one browser. They share an origin and a service worker, and must not mix. */
+async function runSeveralLinksTest(browser) {
+  const viewer = await startStaticViewerServer({ host: 'localhost', port: 0, enableLocalSignal: true });
+  const apps = await Promise.all(
+    ['one', 'two'].map(async (name) => {
+      const posts = [];
+      const server = http.createServer((req, res) => {
+        const { pathname } = new URL(req.url, 'http://app');
+        if (pathname === '/api/name') return res.end(name);
+        if (pathname === '/api/post') {
+          let body = '';
+          req.on('data', (d) => (body += d)).on('end', () => { posts.push(body); res.end(name); });
+          return;
+        }
+        if (pathname === '/api/ticks') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          const timer = setInterval(() => res.write(`data: ${name}\n\n`), 40);
+          res.on('close', () => clearInterval(timer));
+          return;
+        }
+        if (pathname === '/worker.js') {
+          res.writeHead(200, { 'content-type': 'text/javascript' });
+          return res.end(`fetch('/api/name').then((r) => r.text()).then((t) => postMessage(t))`);
+        }
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<title>${name}</title><h1>${name}</h1><p>${pathname}</p><a href="/next">next</a>`);
+      });
+      await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+      const host = await startHost({
+        targetHost: '127.0.0.1',
+        targetPort: server.address().port,
+        signalUrl: viewer.signalUrl,
+        iceServers: [],
+      });
+      return { name, posts, server, host };
+    })
+  );
+  const context = await browser.newContext();
+  const inApp = (page, fn, arg) =>
+    page.evaluate(
+      ([src, a]) => {
+        const win = document.getElementById('app-frame').contentWindow;
+        return new Function('win', 'arg', `return (${src})(win, arg)`)(win, a);
+      },
+      [String(fn), arg]
+    );
+  const showing = (page, name, path) =>
+    page.waitForFunction(
+      ([n, p]) => {
+        const doc = document.getElementById('app-frame').contentDocument;
+        return doc?.readyState === 'complete' && doc.querySelector('h1')?.textContent === n && doc.querySelector('p').textContent === p;
+      },
+      [name, path],
+      { timeout: 8000 }
+    );
+  const names = (pages) =>
+    Promise.all(pages.map((p) => inApp(p, (win) => win.fetch('/api/name').then((r) => r.text()))));
+
+  try {
+    const pages = await Promise.all(apps.map(() => context.newPage()));
+    // Both at the same moment, then each on its own
+    await Promise.all(pages.map((p, i) => p.goto(apps[i].host.buildShareUrl(`${viewer.origin}/`))));
+    await Promise.all(pages.map((p, i) => showing(p, apps[i].name, '/')));
+    assert.deepEqual(await names(pages), ['one', 'two']);
+    for (const p of pages) assert.ok(!p.url().includes('p2p='), 'the link in the address bar stays as it was sent');
+
+    for (let i = 0; i < 5; i++) {
+      await Promise.all(
+        pages.map((p, k) => inApp(p, (win, body) => win.fetch('/api/post', { method: 'POST', body }).then((r) => r.text()), `${k}`))
+      );
+    }
+    assert.deepEqual(apps.map((a) => a.posts.join('')), ['00000', '11111'], 'posts reach their own server');
+
+    const ticks = await Promise.all(
+      pages.map((p) =>
+        inApp(p, (win) => {
+          win.got = [];
+          new win.EventSource('/api/ticks').onmessage = (e) => win.got.push(e.data);
+          return new Promise((ok) => {
+            const w = new win.Worker('/worker.js');
+            w.onmessage = (e) => ok(e.data);
+          });
+        })
+      )
+    );
+    assert.deepEqual(ticks, ['one', 'two'], 'a Web Worker talks to its own server');
+    const before = await Promise.all(pages.map((p) => inApp(p, (win) => win.got.length)));
+    await new Promise((ok) => setTimeout(ok, 300));
+    const after = await Promise.all(pages.map((p) => inApp(p, (win) => [win.got.length, [...new Set(win.got)].join()])));
+    after.forEach(([n, who], i) => {
+      assert.ok(n > before[i], 'the live stream keeps going');
+      assert.equal(who, apps[i].name);
+    });
+
+    const everyone = (fn, path) =>
+      Promise.all(pages.map(async (p, i) => { await inApp(p, fn); await showing(p, apps[i].name, path); }));
+    await everyone((win) => win.document.querySelector('a').click(), '/next');
+    await everyone((win) => { win.document.querySelector('p').textContent = ''; win.location.reload(); }, '/next');
+    await everyone((win) => { win.location.href = '/third'; }, '/third');
+    await everyone((win) => win.history.back(), '/next');
+    await everyone((win) => win.history.back(), '/');
+    assert.deepEqual(await names(pages), ['one', 'two']);
+
+    // The browser stops an idle worker, which then has to find everyone again
+    const cdp = await context.newCDPSession(pages[0]);
+    await cdp.send('ServiceWorker.enable');
+    await cdp.send('ServiceWorker.stopAllWorkers');
+    assert.deepEqual(await names(pages), ['one', 'two'], 'after the worker restarted');
+    await cdp.send('ServiceWorker.stopAllWorkers');
+    await everyone((win) => win.document.querySelector('a').click(), '/next');
+
+    // Closing the newest leaves the other alone
+    await pages[1].close();
+    assert.deepEqual(await names([pages[0]]), ['one']);
+    console.log('PASS [several links] 2 links in one browser each keep to their own server');
+  } finally {
+    await context.close();
+    for (const a of apps) { a.host.close(); a.server.closeAllConnections(); a.server.close(); }
+    await viewer.close();
+  }
+}
+
+/** A dev server on `localhost`, which on a Mac is ::1 only and is what Vite does, and Ctrl+C while someone still has the link open. */
+async function runCliTest(browser) {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<h1>on localhost</h1>');
+  });
+  await new Promise((ok) => server.listen(0, 'localhost', ok));
+  const bin = path.join(import.meta.dirname, '..', 'bin', 'p2p-localhost.mjs');
+  const start = async (...args) => {
+    const child = spawn(process.execPath, [bin, String(server.address().port), '--local-signal', ...args]);
+    let out = '';
+    for (const s of [child.stdout, child.stderr]) s.on('data', (d) => (out += d));
+    for (let i = 0; i < 100 && !out.includes('Viewer:') && child.exitCode === null; i++) await new Promise((ok) => setTimeout(ok, 50));
+    return { child, link: out.match(/Share URL:\s+(\S+)/)?.[1], out };
+  };
+  const [a, b] = await Promise.all([start(), start()]);
+  const context = await browser.newContext();
+  try {
+    assert.ok(a.link && b.link, `two shares with no port given both start\n${a.out}${b.out}`);
+    assert.notEqual(new URL(a.link).port, new URL(b.link).port);
+    const page = await context.newPage();
+    await page.goto(a.link);
+    await page.waitForFunction(() => document.getElementById('app-frame').contentDocument?.querySelector('h1')?.textContent === 'on localhost', null, { timeout: 8000 });
+    const idle = net.connect(new URL(a.link).port, '127.0.0.1');
+    idle.on('error', () => {});
+    const exited = new Promise((ok) => a.child.on('exit', () => ok(true)));
+    a.child.kill('SIGINT');
+    assert.ok(await Promise.race([exited, new Promise((ok) => setTimeout(ok, 3000, false))]), 'stops while a guest is connected');
+    console.log('PASS [cli] shares a server on localhost, finds a free viewer port, and stops with a guest connected');
+  } finally {
+    await context.close();
+    for (const { child } of [a, b]) child.kill('SIGKILL');
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
 async function main() {
   const executablePath = findChromiumExecutable();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     await runCoreSuite(browser, { modeLabel: 'local-signal', usePublicMqtt: false });
     await runMultiPeerAnd502Test(browser);
+    await runSeveralLinksTest(browser);
+    await runCliTest(browser);
     await runManualZeroRelayTest(browser);
     if (!process.env.SKIP_PUBLIC_SIGNAL) {
       await runCoreSuite(browser, { modeLabel: 'public-mqtt-wss', usePublicMqtt: true });

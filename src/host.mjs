@@ -918,7 +918,7 @@ function buildTurnIceServer(turn) {
  * Start a multi-peer p2p-localhost host using encrypted signaling (public MQTT-WSS or custom WS).
  */
 export async function startHost({
-  targetHost = '127.0.0.1',
+  targetHost = 'localhost',
   targetPort,
   room = randomToken(9),
   key = randomToken(32),
@@ -1155,7 +1155,7 @@ export async function startHost({
  * Returns { offerCode, buildShareUrl(viewerBaseUrl), acceptAnswer(answerCode), close() }.
  */
 export async function startManualHost({
-  targetHost = '127.0.0.1',
+  targetHost = 'localhost',
   targetPort,
   iceServers = [],
   chunkSizeCap = 131072,

@@ -24,10 +24,10 @@ const PKG_VERSION = JSON.parse(
 function parseArgs(argv) {
   const opts = {
     port: null,
-    targetHost: '127.0.0.1',
+    targetHost: 'localhost', // like a browser: Vite and others listen on ::1 only
     viewerUrl: process.env.P2P_LOCALHOST_VIEWER || null,
     localViewer: false,
-    viewerPort: 4173,
+    viewerPort: null,
     signalUrl: null,
     localSignal: false,
     turnUrl: process.env.P2P_LOCALHOST_TURN_URL || null,
@@ -84,8 +84,8 @@ Usage:
 Options:
   --viewer <url>       Your static HTTPS viewer URL (or set P2P_LOCALHOST_VIEWER).
                        If omitted, serves viewer/ locally on http://localhost:<viewer-port>.
-  --viewer-port <n>    Port for local static viewer server (default: 4173)
-  --host <addr>        Local target hostname (default: 127.0.0.1)
+  --viewer-port <n>    Port for local static viewer server (default: 4173, or the next free one)
+  --host <addr>        Local target hostname (default: localhost)
   --signal <ws-url>    Custom WebSocket signaling URL (default: public MQTT-over-WSS)
   --local-signal       Use built-in local WebSocket signaling on the static viewer (offline test)
   --turn <url>         Optional TURN server URL for symmetric NAT fallback (or P2P_LOCALHOST_TURN_URL)
@@ -113,11 +113,18 @@ async function main() {
   let viewerBase = opts.localViewer ? null : opts.viewerUrl;
 
   if (!viewerBase) {
-    staticViewer = await startStaticViewerServer({
-      host: 'localhost',
-      port: opts.viewerPort,
-      enableLocalSignal: opts.localSignal,
-    });
+    for (let port = opts.viewerPort ?? 4173; !staticViewer; port++) {
+      try {
+        staticViewer = await startStaticViewerServer({
+          host: 'localhost',
+          port,
+          enableLocalSignal: opts.localSignal,
+        });
+      } catch (err) {
+        // Another share is using it. Only move on if nobody asked for this port.
+        if (err.code !== 'EADDRINUSE' || opts.viewerPort !== null || port > 4272) throw err;
+      }
+    }
     viewerBase = `${staticViewer.origin}/`;
   }
 

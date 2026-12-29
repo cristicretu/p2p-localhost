@@ -18,10 +18,14 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 const WS_SHIM_TAG = new TextEncoder().encode('<script src="/_p2p/ws-shim.js"></script>');
 const textDecoder = new TextDecoder();
 
-let bridgePort = null;
-let bridgeWaiters = [];
+// One browser can have several share links open, and they all use this one worker. Every shell has an id (its link),
+// and every page is remembered by the link it came from, so its requests go to the right computer.
+const bridges = new Map(); // link -> MessagePort of its shell, the most recent last
+const pages = new Map(); // client id -> link
+const waiting = new Set(); // called when a bridge or a page turns up
+let asked = null; // the first time this worker had to ask who is there
 let nextStreamId = 1;
-const activeStreams = new Map(); // streamId -> { resolveHead, rejectHead, controller, injectShim, shimInjected }
+const activeStreams = new Map(); // streamId -> { port, resolveHead, rejectHead, controller, injectShim, shimInjected }
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -31,8 +35,10 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-function failAllStreams(reason) {
-  for (const [, st] of activeStreams) {
+function failStreams(port, reason) {
+  for (const [streamId, st] of activeStreams) {
+    if (st.port !== port) continue;
+    activeStreams.delete(streamId);
     if (st.resolveHead) {
       st.resolveHead(
         new Response(`p2p-localhost: ${reason}`, {
@@ -48,7 +54,6 @@ function failAllStreams(reason) {
       } catch {}
     }
   }
-  activeStreams.clear();
 }
 
 /**
@@ -93,10 +98,11 @@ function spliceWsShimBytes(chunk) {
 
 function handleBridgeMessage(event) {
   const msg = event.data;
+  const port = event.currentTarget;
   if (!msg || typeof msg !== 'object') return;
 
   if (msg.type === 'PING') {
-    bridgePort?.postMessage({ type: 'PONG', ts: msg.ts });
+    port.postMessage({ type: 'PONG', ts: msg.ts });
     return;
   }
 
@@ -184,7 +190,7 @@ function handleBridgeMessage(event) {
       },
       cancel() {
         activeStreams.delete(streamId);
-        bridgePort?.postMessage({ type: 'ABORT', streamId });
+        port.postMessage({ type: 'ABORT', streamId });
       },
     });
 
@@ -237,7 +243,7 @@ function pushChunkToStream(streamId, st, bytes, fin) {
       st.controller.enqueue(out);
     } catch {
       activeStreams.delete(streamId);
-      bridgePort?.postMessage({ type: 'ABORT', streamId });
+      st.port.postMessage({ type: 'ABORT', streamId });
       return;
     }
   }
@@ -255,60 +261,96 @@ function pushChunkToStream(streamId, st, bytes, fin) {
   }
 }
 
-function attachPort(port) {
-  if (bridgePort && bridgePort !== port) {
-    try { bridgePort.close(); } catch {}
+function attachBridge(link, port) {
+  const before = bridges.get(link);
+  if (before) {
+    // Answers still on their way come in through the new port
+    for (const st of activeStreams.values()) if (st.port === before) st.port = port;
+    bridges.delete(link);
+    try { before.close(); } catch {}
   }
-  bridgePort = port;
-  bridgePort.onmessage = handleBridgeMessage;
-  bridgePort.postMessage({ type: 'BRIDGE_READY' });
+  bridges.set(link, port);
+  port.onmessage = handleBridgeMessage;
+  port.postMessage({ type: 'BRIDGE_READY' });
+  for (const check of [...waiting]) check();
+}
 
-  const waiters = bridgeWaiters;
-  bridgeWaiters = [];
-  for (const w of waiters) w.resolve(bridgePort);
+function detachBridge(link, reason) {
+  const port = bridges.get(link);
+  if (!port) return;
+  bridges.delete(link);
+  try { port.close(); } catch {}
+  failStreams(port, reason);
 }
 
 self.addEventListener('message', (event) => {
   const data = event.data;
   if (!data || typeof data !== 'object') return;
+  const link = data.link || event.source?.id;
 
   if (data.type === 'ATTACH_BRIDGE' && event.ports && event.ports[0]) {
-    attachPort(event.ports[0]);
+    attachBridge(link, event.ports[0]);
   } else if (data.type === 'DETACH_BRIDGE') {
-    if (bridgePort) {
-      try { bridgePort.close(); } catch {}
-      bridgePort = null;
-    }
-    failAllStreams('Peer disconnected');
+    detachBridge(link, 'Peer disconnected');
+  } else if (data.type === 'PAGE_OF' && event.source) {
+    pages.set(event.source.id, link);
+    for (const check of [...waiting]) check();
   }
 });
 
-async function ensureBridgePort() {
-  if (bridgePort) return bridgePort;
-
-  // Ask any open shell window to re-attach its live WebRTC bridge port
-  const windowClients = await self.clients.matchAll({
-    type: 'window',
-    includeUncontrolled: true,
-  });
-  for (const client of windowClients) {
-    client.postMessage({ type: 'REQUEST_BRIDGE_PORT' });
+/**
+ * Which link a request belongs to. A page's requests carry its client id, and so does the navigation that leaves it,
+ * which is how the next page inherits the link. The very first page has no predecessor: the shell puts its id in the
+ * referrer for that one.
+ */
+function linkOf(event) {
+  let link = pages.get(event.clientId);
+  if (!link && event.request.mode === 'navigate' && event.request.referrer) {
+    link = new URL(event.request.referrer).searchParams.get('p2p');
   }
+  if (link && event.resultingClientId) pages.set(event.resultingClientId, link);
+  return link;
+}
 
-  if (bridgePort) return bridgePort;
+/** Shells answer with their bridge unless we have it, pages with the link they belong to. */
+async function askWindows() {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  for (const client of windows) client.postMessage({ type: 'REQUEST_BRIDGE_PORT', have: [...bridges.keys()] });
+}
+
+/** For when the bridge isn't at hand: the browser restarted this worker, or the page is one we can't place. */
+async function findBridge(event) {
+  const find = () => {
+    const link = linkOf(event);
+    if (link) return bridges.get(link);
+    // Unknown, such as a request from a Web Worker. With one link open there is no doubt; otherwise the newest is the
+    // best guess, once everyone had a moment to answer.
+    return asked === 'answered' ? [...bridges.values()].at(-1) : null;
+  };
+  const now = find();
+  if (now) return now;
 
   return new Promise((resolve, reject) => {
-    const waiter = { resolve, reject };
-    const timer = setTimeout(() => {
-      const idx = bridgeWaiters.indexOf(waiter);
-      if (idx >= 0) bridgeWaiters.splice(idx, 1);
-      reject(new Error('No active WebRTC tunnel connection'));
-    }, 3000);
-    waiter.resolve = (port) => {
+    const check = () => {
+      const port = find();
+      if (!port) return;
+      waiting.delete(check);
       clearTimeout(timer);
       resolve(port);
     };
-    bridgeWaiters.push(waiter);
+    const timer = setTimeout(() => {
+      waiting.delete(check);
+      reject(new Error('No active WebRTC tunnel connection'));
+    }, 3000);
+    waiting.add(check);
+    askWindows();
+    if (!asked) {
+      asked = 'waiting';
+      setTimeout(() => {
+        asked = 'answered';
+        for (const c of [...waiting]) c();
+      }, 250);
+    }
   });
 }
 
@@ -324,6 +366,7 @@ function sendRequestOverPort(port, request, url, method, bodyBuf) {
 
   const headPromise = new Promise((resolve, reject) => {
     activeStreams.set(streamId, {
+      port,
       method,
       resolveHead: resolve,
       rejectHead: reject,
@@ -354,17 +397,19 @@ function sendRequestOverPort(port, request, url, method, bodyBuf) {
   return headPromise;
 }
 
-function proxyFetch(request, url) {
+function proxyFetch(event, url) {
+  const { request } = event;
   const method = request.method.toUpperCase();
-  // Synchronous fast-path for GET/HEAD when bridgePort is already attached (zero microtask hops)
-  if (bridgePort && (method === 'GET' || method === 'HEAD')) {
-    return sendRequestOverPort(bridgePort, request, url, method, null);
+  // Synchronous fast-path for GET/HEAD when the bridge is already attached (zero microtask hops)
+  const attached = bridges.get(linkOf(event));
+  if (attached && (method === 'GET' || method === 'HEAD')) {
+    return sendRequestOverPort(attached, request, url, method, null);
   }
 
   return (async () => {
     let port;
     try {
-      port = await ensureBridgePort();
+      port = attached || (await findBridge(event));
     } catch (err) {
       return new Response(`p2p-localhost: ${err.message}`, {
         status: 503,
@@ -403,5 +448,5 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(proxyFetch(req, url));
+  event.respondWith(proxyFetch(event, url));
 });

@@ -15,12 +15,12 @@ Browser tab (static viewer origin)
          │  DTLS-encrypted WebRTC DataChannels (ctrl + bulk, 8-byte binary framing)
          ▼
 Local CLI (Node 22+ / libdatachannel)
-  └── Dual-channel scheduler (p2p-localhost ctrl + p2p-bulk) + HTTP/1.1 & WS bridge -> 127.0.0.1:<port>
+  └── Dual-channel scheduler (p2p-localhost ctrl + p2p-bulk) + HTTP/1.1 & WS bridge -> localhost:<port>
 ```
 
 1. The local CLI prints a share URL whose fragment (`#r=...&k=...`) holds an ephemeral room ID and 256-bit AES-GCM key. URL fragments are never sent to static hosts.
 2. Host and browser exchange ~4 KB of AES-256-GCM encrypted WebRTC SDP/ICE messages via public MQTT-over-WSS relays (HiveMQ, EMQX, and Mosquitto raced in parallel) or completely offline via `--manual` copy/paste SDP. Once the DataChannels open, signaling disconnects.
-3. The viewer registers `sw.js` at scope `/`, attaches a `MessageChannel` bridge, and mounts `<iframe src="/">` full-bleed. Every `fetch` (HTML, CSS, JS, images, `POST`/`PUT`/`DELETE`, redirects, SSE `ReadableStream`, large binary files) is multiplexed over the DataChannels to `127.0.0.1:<port>` and streamed back to the browser.
+3. The viewer registers `sw.js` at scope `/`, attaches a `MessageChannel` bridge, and mounts `<iframe src="/">` full-bleed. Every `fetch` (HTML, CSS, JS, images, `POST`/`PUT`/`DELETE`, redirects, SSE `ReadableStream`, large binary files) is multiplexed over the DataChannels to `localhost:<port>` and streamed back to the browser.
 4. For `text/html` documents, `sw.js` injects `/_p2p/ws-shim.js` (byte-safe splice after `<head>`) so same-origin WebSockets tunnel over the control DataChannel.
 
 ## Comparison

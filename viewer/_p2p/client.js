@@ -103,6 +103,7 @@ async function registerServiceWorker() {
 
 class TunnelClient {
   constructor() {
+    this.id = randomToken(8); // tells sw.js our pages apart from those of other links open in this browser
     this.pc = null;
     this.dc = null;
     this.bulkDc = null;
@@ -145,7 +146,7 @@ class TunnelClient {
         this.handleSwMessage(msg);
       };
 
-      target.postMessage({ type: 'ATTACH_BRIDGE' }, [mc.port2]);
+      target.postMessage({ type: 'ATTACH_BRIDGE', link: this.id }, [mc.port2]);
     });
   }
 
@@ -561,7 +562,8 @@ class TunnelClient {
 
     // Auto re-attach if Chrome restarts an idle Service Worker
     navigator.serviceWorker.addEventListener('message', (ev) => {
-      if (ev.data?.type === 'REQUEST_BRIDGE_PORT' && this.dc?.readyState === 'open') {
+      if (ev.data?.type !== 'REQUEST_BRIDGE_PORT' || ev.data.have?.includes(this.id)) return;
+      if (this.dc?.readyState === 'open') {
         this.attachSwBridge(reg).catch(() => {});
       }
     });
@@ -586,7 +588,14 @@ class TunnelClient {
       } catch {}
     };
     els.appFrame.addEventListener('load', syncTitle);
+
+    // The app's first request carries our id in its referrer, so sw.js knows which link it belongs to
+    const { href } = window.location;
+    window.history.replaceState(null, '', `?p2p=${this.id}${window.location.hash}`);
+    els.appFrame.addEventListener('load', () => window.history.replaceState(null, '', href), { once: true });
+    els.appFrame.referrerPolicy = 'same-origin';
     els.appFrame.src = '/';
+    window.addEventListener('pagehide', () => this.onDisconnect());
 
     // Keep Service Worker alive & track RTT
     this.heartbeatTimer = setInterval(() => {
@@ -821,7 +830,7 @@ class TunnelClient {
       this.heartbeatTimer = null;
     }
     try {
-      this.swWorker?.postMessage({ type: 'DETACH_BRIDGE' });
+      this.swWorker?.postMessage({ type: 'DETACH_BRIDGE', link: this.id });
     } catch {}
     if (!els.appFrame.hidden) {
       els.disconnectBar.hidden = false;
