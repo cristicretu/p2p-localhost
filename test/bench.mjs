@@ -33,7 +33,7 @@ function summarize(values) {
   };
 }
 
-export async function runBenchmark({ runs = 7, chunkSizeCap = 65536 } = {}) {
+export async function runBenchmark({ runs = 7, chunkSizeCap = 131072 } = {}) {
   const demo = await startDemoServer();
   const viewer = await startStaticViewerServer({ host: 'localhost', port: 0, enableLocalSignal: true });
   const host = await startHost({
@@ -94,6 +94,20 @@ export async function runBenchmark({ runs = 7, chunkSizeCap = 65536 } = {}) {
         httpRtts.push(performance.now() - t0);
       }
 
+      // 2b. Full HTTP POST JSON RTT (20 samples)
+      const postRtts = [];
+      const postPayload = JSON.stringify({ hello: 'p2p', seq: 1 });
+      for (let i = 0; i < 20; i++) {
+        const t0 = performance.now();
+        const r = await win.fetch('/api/echo', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: postPayload,
+        });
+        await r.json();
+        postRtts.push(performance.now() - t0);
+      }
+
       // 3. 30 concurrent assets (runs samples)
       const concurrent30Ms = [];
       for (let r = 0; r < runs; r++) {
@@ -129,13 +143,59 @@ export async function runBenchmark({ runs = 7, chunkSizeCap = 65536 } = {}) {
         blobMbps.push(10 / (elapsedMs / 1000));
       }
 
+      // 5. Mixed-load fairness: 10 sequential JSON API requests DURING a saturating 10 MiB download
+      const mixedApiRtts = [];
+      const mixedBlobP = win.fetch('/api/blob?mb=10&r=mixed').then(async (r) => {
+        const exp = r.headers.get('x-blob-sha256');
+        const ab = await r.arrayBuffer();
+        const dg = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', ab)))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        if (ab.byteLength !== 10 * 1024 * 1024 || dg !== exp) throw new Error('Mixed blob SHA mismatch');
+        return ab.byteLength;
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      for (let i = 0; i < 10; i++) {
+        const t0 = performance.now();
+        await win.fetch(`/api/redirect-target?ok=m${i}`).then((r) => r.json());
+        mixedApiRtts.push(performance.now() - t0);
+      }
+      await mixedBlobP;
+
+      // 6. 1 MiB binary PUT upload throughput (5 samples, SHA-256 verified)
+      const uploadPayload = new Uint8Array(1024 * 1024);
+      for (let i = 0; i < uploadPayload.length; i++) uploadPayload[i] = (i * 17 + 3) & 0xff;
+      const expectedUploadSha = Array.from(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', uploadPayload))
+      )
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      const uploadMbps = [];
+      for (let r = 0; r < 5; r++) {
+        const t0 = performance.now();
+        const res = await win.fetch('/api/echo', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/octet-stream' },
+          body: uploadPayload,
+        });
+        const j = await res.json();
+        const elapsedMs = performance.now() - t0;
+        if (j.byteLength !== uploadPayload.byteLength || j.sha256 !== expectedUploadSha) {
+          throw new Error('Upload SHA mismatch');
+        }
+        uploadMbps.push(1 / (elapsedMs / 1000));
+      }
+
       return {
         chunkSize: window.__p2p.chunkSize,
         dcRtts,
         httpRtts,
+        postRtts,
         concurrent30Ms,
         blobMs,
         blobMbps,
+        mixedApiRtts,
+        uploadMbps,
         shaVerified,
       };
     }, { runs });
@@ -151,9 +211,12 @@ export async function runBenchmark({ runs = 7, chunkSizeCap = 65536 } = {}) {
       connectMs: Number(connectMs.toFixed(1)),
       dcRttMs: summarize(results.dcRtts),
       httpRttMs: summarize(results.httpRtts),
+      postRttMs: summarize(results.postRtts),
       concurrent30Ms: summarize(results.concurrent30Ms),
       blob10MBMs: summarize(results.blobMs),
       blob10MBThroughputMBs: summarize(results.blobMbps),
+      mixedApiRttMs: summarize(results.mixedApiRtts),
+      upload1MBThroughputMBs: summarize(results.uploadMbps),
       directDemoHits,
       signalBytes: viewer.signalStats.bytes,
       tunnelHttpBytesViaServer: 0,
@@ -170,7 +233,7 @@ export async function runBenchmark({ runs = 7, chunkSizeCap = 65536 } = {}) {
 }
 
 if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1]) {
-  const chunkCap = Number(process.argv[2] || 65536);
+  const chunkCap = Number(process.argv[2] || 131072);
   const runs = Number(process.argv[3] || 7);
   const s = await runBenchmark({ runs, chunkSizeCap: chunkCap });
   cleanupWebRtc();
@@ -179,9 +242,14 @@ if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1]) {
   console.log(`Connect time:      ${s.connectMs} ms`);
   console.log(`DC Ping RTT:       p50=${s.dcRttMs.p50.toFixed(2)} ms | p95=${s.dcRttMs.p95.toFixed(2)} ms`);
   console.log(`HTTP GET RTT:      p50=${s.httpRttMs.p50.toFixed(2)} ms | p95=${s.httpRttMs.p95.toFixed(2)} ms`);
+  console.log(`HTTP POST RTT:     p50=${s.postRttMs.p50.toFixed(2)} ms | p95=${s.postRttMs.p95.toFixed(2)} ms`);
   console.log(`30 parallel assets:p50=${s.concurrent30Ms.p50.toFixed(1)} ms | p95=${s.concurrent30Ms.p95.toFixed(1)} ms`);
   console.log(
     `10 MiB binary:     p50=${s.blob10MBThroughputMBs.p50.toFixed(1)} MB/s (${s.blob10MBMs.p50.toFixed(0)} ms) | p95=${s.blob10MBMs.p95.toFixed(0)} ms (SHA-256 bit-exact)`
   );
+  console.log(
+    `Mixed-load API:    p50=${s.mixedApiRttMs.p50.toFixed(1)} ms | p95=${s.mixedApiRttMs.p95.toFixed(1)} ms (during 10 MiB download)`
+  );
+  console.log(`1 MiB PUT upload:  p50=${s.upload1MBThroughputMBs.p50.toFixed(1)} MB/s | min=${s.upload1MBThroughputMBs.min.toFixed(1)} MB/s (SHA-256 bit-exact)`);
   console.log(`Direct demo hits:  ${s.directDemoHits} | Signaling bytes: ${s.signalBytes} B | Tunnel HTTP bytes via server: 0`);
 }

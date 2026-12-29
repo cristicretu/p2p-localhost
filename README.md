@@ -10,10 +10,10 @@ Browser tab (static viewer origin)
   ├── sw.js                         Intercepts every same-origin fetch() as a reverse proxy
   └── <iframe src="/">              Renders the proxied app full-bleed
          │
-         │  DTLS-encrypted WebRTC DataChannel (8-byte binary multiplexed frames)
+         │  DTLS-encrypted WebRTC DataChannels (ctrl + bulk, 8-byte binary framing)
          ▼
 Local CLI (Node 22+ / libdatachannel)
-  └── Fair round-robin scheduler + HTTP/1.1 & WebSocket bridge -> 127.0.0.1:<port>
+  └── Dual-channel scheduler (p2p-localhost ctrl + p2p-bulk) + HTTP/1.1 & WS bridge -> 127.0.0.1:<port>
 ```
 
 1. The local CLI prints a share URL whose fragment (`#r=...&k=...`) holds an ephemeral room ID and 256-bit AES-GCM key. URL fragments are never sent to static hosts.
@@ -74,18 +74,19 @@ npm run demo
 
 ## Measured performance
 
-Measured on macOS arm64 (Apple M4 Max), Node v24.9.0, headless Chromium (`playwright-core`) against a separate-origin demo server (`N=7` runs, SHA-256 verified on every 10 MiB transfer, `0` direct browser hits to the target port):
+Measured on macOS arm64 (Apple M4 Max), Node v24.9.0, headless Chromium (`playwright-core`) against a separate-origin demo server (interleaved A/B `N=5` pairs, SHA-256 verified on every 10 MiB download and 1 MiB upload, `0` direct browser hits to the target port):
 
-| Metric | Baseline (initial) | Optimized (zero-copy + SCTP tuning) |
+| Metric | Initial (`4dc576f`) | Optimized (dual-DC + `RES_FULL`/`REQ_FULL` + 512 KiB SCTP pacing) |
 | --- | --- | --- |
-| WebRTC DataChannel Ping RTT | 1.20 ms p50 (4.10 ms p95) | 0.20 ms p50 (0.30 ms p95) |
-| HTTP GET RTT (SW + WebRTC + localhost) | 2.80 ms p50 (9.40 ms p95) | 1.00 ms p50 (1.60 ms p95) |
-| 30 concurrent assets | 20.1 ms p50 (26.8 ms p95) | 12.4 ms p50 (14.0 ms p95) |
-| 10 MiB binary download (SHA-256 exact) | 22.9 MB/s p50 (437 ms) | 46.4 MB/s p50 (216 ms, 227 ms p95) |
-| Signaling bytes (encrypted SDP only) | 3,092 B | 3,088 B |
+| Mixed-load API p95 (during 10 MiB download) | 121.8 ms | **31.0 ms (3.93x faster)** |
+| HTTP POST RTT p95 | 2.30 ms | **2.10 ms** |
+| 30 parallel assets | 13.5 ms p50 (14.0 ms p95) | **13.0 ms p50 (13.4 ms p95)** |
+| 10 MiB binary download (SHA-256 exact) | 44.6 MB/s p50 | **44.4 MB/s p50** (90% of 49.7 MB/s raw Chrome `dcsctp` ceiling) |
+| 1 MiB PUT upload (SHA-256 exact) | 23.0 MB/s p50 | **22.9 MB/s p50** |
+| Signaling bytes (encrypted SDP only) | ~4 KB | ~4 KB |
 | HTTP payload bytes via any relay server | 0 B | 0 B |
 
-Raw `libdatachannel` <-> `libdatachannel` DTLS+SCTP loopback ceiling on the same machine measured 49.2 MB/s (94% utilization end-to-end through HTTP + Service Worker).
+Raw Chromium `dcsctp` <-> `libdatachannel` DTLS+SCTP loopback ceiling measured 49.7 MB/s (1 PC, 128 KiB) to 52.9 MB/s (2 PCs), capped by single-process `usrsctp` + DTLS overhead.
 
 ## Tests & benchmarks
 

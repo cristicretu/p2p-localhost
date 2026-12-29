@@ -198,9 +198,16 @@ export function connectMqttWs(
             }
           }, timeoutMs)
         : null;
+      if (timer?.unref) timer.unref();
 
       ws.onopen = () => {
-        ws.send(buildConnectPacket(clientId, 30));
+        if (closed || !ws || ws.readyState !== 1) {
+          try { ws?.close(); } catch {}
+          return;
+        }
+        try {
+          ws.send(buildConnectPacket(clientId, 30));
+        } catch {}
       };
 
       ws.onmessage = async (ev) => {

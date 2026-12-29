@@ -8,6 +8,11 @@
  *   Byte 4..7: uint32 streamId
  *   Byte 8..N: payload bytes (SCTP delivers exact message boundaries)
  *
+ * Full single-frame layout (REQ_FULL / RES_FULL):
+ *   Byte 8..11:  uint32 headJsonLen
+ *   Byte 12..M:  UTF-8 JSON header bytes
+ *   Byte M..N:   raw body bytes
+ *
  * Zero Node-only dependencies — runs identically in browsers, Service Workers, and Node 22+.
  */
 
@@ -17,10 +22,12 @@ export const FrameType = Object.freeze({
   REQ_HEAD: 0x01,
   REQ_BODY: 0x02,
   REQ_ABORT: 0x03,
+  REQ_FULL: 0x04,
 
   RES_HEAD: 0x11,
   RES_BODY: 0x12,
   RES_ERROR: 0x13,
+  RES_FULL: 0x14,
 
   WS_OPEN: 0x20,
   WS_OPENED: 0x21,
@@ -39,10 +46,15 @@ export const Flags = Object.freeze({
 });
 
 export const DEFAULT_CHUNK_SIZE = 16384; // 16 KiB safe floor across all browsers
-export const MAX_CHUNK_SIZE = 65536; // 64 KiB when negotiated maxMessageSize allows
+export const MAX_CHUNK_SIZE = 131072; // 128 KiB halves SCTP/IPC framing overhead on large streams
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const hasNodeBuffer = typeof Buffer !== 'undefined' && typeof Buffer.allocUnsafe === 'function';
+
+function allocFrameBuffer(size) {
+  return hasNodeBuffer ? Buffer.allocUnsafe(size) : new Uint8Array(size);
+}
 
 /**
  * Encode a binary frame.
@@ -55,12 +67,15 @@ const textDecoder = new TextDecoder();
  */
 export function encodeFrame(type, streamId, payload = null, flags = 0, meta = 0) {
   const payloadLen = payload ? payload.byteLength : 0;
-  const out = new Uint8Array(HEADER_SIZE + payloadLen);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  view.setUint8(0, type);
-  view.setUint8(1, flags);
-  view.setUint16(2, meta & 0xffff, false);
-  view.setUint32(4, streamId >>> 0, false);
+  const out = allocFrameBuffer(HEADER_SIZE + payloadLen);
+  out[0] = type;
+  out[1] = flags;
+  out[2] = (meta >>> 8) & 0xff;
+  out[3] = meta & 0xff;
+  out[4] = (streamId >>> 24) & 0xff;
+  out[5] = (streamId >>> 16) & 0xff;
+  out[6] = (streamId >>> 8) & 0xff;
+  out[7] = streamId & 0xff;
   if (payloadLen > 0) {
     out.set(payload, HEADER_SIZE);
   }
@@ -68,11 +83,68 @@ export function encodeFrame(type, streamId, payload = null, flags = 0, meta = 0)
 }
 
 /**
- * Encode a JSON-payload frame.
+ * Encode a JSON-payload frame with single-pass UTF-8 encodeInto (avoids intermediate allocation).
  */
 export function encodeJsonFrame(type, streamId, obj, flags = 0, meta = 0) {
-  const payload = textEncoder.encode(JSON.stringify(obj));
-  return encodeFrame(type, streamId, payload, flags, meta);
+  const json = JSON.stringify(obj);
+  const maxBytes = json.length * 3;
+  const out = allocFrameBuffer(HEADER_SIZE + maxBytes);
+  out[0] = type;
+  out[1] = flags;
+  out[2] = (meta >>> 8) & 0xff;
+  out[3] = meta & 0xff;
+  out[4] = (streamId >>> 24) & 0xff;
+  out[5] = (streamId >>> 16) & 0xff;
+  out[6] = (streamId >>> 8) & 0xff;
+  out[7] = streamId & 0xff;
+  const { written } = textEncoder.encodeInto(json, out.subarray(HEADER_SIZE));
+  return out.subarray(0, HEADER_SIZE + written);
+}
+
+/**
+ * Encode a combined head-JSON + raw-body frame (REQ_FULL / RES_FULL) in a single allocation.
+ * Avoids multi-frame SCTP & MessagePort round-trips for small HTTP messages.
+ */
+export function encodeFullFrame(type, streamId, headObj, bodyBytes = null, flags = Flags.FIN) {
+  const json = JSON.stringify(headObj);
+  const bodyLen = bodyBytes ? bodyBytes.byteLength : 0;
+  const maxHeadBytes = json.length * 3;
+  const out = allocFrameBuffer(HEADER_SIZE + 4 + maxHeadBytes + bodyLen);
+  const { written: hl } = textEncoder.encodeInto(json, out.subarray(12));
+  out[0] = type;
+  out[1] = flags;
+  out[2] = 0;
+  out[3] = 0;
+  out[4] = (streamId >>> 24) & 0xff;
+  out[5] = (streamId >>> 16) & 0xff;
+  out[6] = (streamId >>> 8) & 0xff;
+  out[7] = streamId & 0xff;
+  out[8] = (hl >>> 24) & 0xff;
+  out[9] = (hl >>> 16) & 0xff;
+  out[10] = (hl >>> 8) & 0xff;
+  out[11] = hl & 0xff;
+  if (bodyLen > 0) {
+    out.set(bodyBytes, 12 + hl);
+  }
+  return out.subarray(0, 12 + hl + bodyLen);
+}
+
+/**
+ * Decode a REQ_FULL / RES_FULL payload into { head, body }.
+ * @param {Uint8Array} payload
+ */
+export function decodeFullPayload(payload) {
+  if (!payload || payload.byteLength < 4) {
+    throw new Error('Truncated full-frame payload');
+  }
+  const headLen =
+    ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
+  if (4 + headLen > payload.byteLength) {
+    throw new Error(`Invalid full-frame headLen=${headLen}`);
+  }
+  const head = JSON.parse(textDecoder.decode(payload.subarray(4, 4 + headLen)));
+  const body = payload.subarray(4 + headLen);
+  return { head, body };
 }
 
 /**
@@ -85,11 +157,11 @@ export function decodeFrame(raw) {
   if (bytes.byteLength < HEADER_SIZE) {
     throw new Error(`Truncated frame: ${bytes.byteLength} bytes`);
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const type = view.getUint8(0);
-  const flags = view.getUint8(1);
-  const meta = view.getUint16(2, false);
-  const streamId = view.getUint32(4, false);
+  const type = bytes[0];
+  const flags = bytes[1];
+  const meta = (bytes[2] << 8) | bytes[3];
+  const streamId =
+    ((bytes[4] << 24) | (bytes[5] << 16) | (bytes[6] << 8) | bytes[7]) >>> 0;
   const payload = bytes.subarray(HEADER_SIZE);
   return { type, flags, meta, streamId, payload };
 }

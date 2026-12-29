@@ -12,6 +12,7 @@ import {
   DEFAULT_CHUNK_SIZE,
   encodeFrame,
   encodeJsonFrame,
+  encodeFullFrame,
   decodeFrame,
   decodeJsonPayload,
   encodePingPayload,
@@ -26,8 +27,8 @@ const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
-const DC_HIGH_WATER = 1024 * 1024; // 1 MiB
-const DC_LOW_WATER = 256 * 1024; // 256 KiB
+const DC_HIGH_WATER = 2 * 1024 * 1024; // 2 MiB
+const DC_LOW_WATER = 512 * 1024; // 512 KiB
 
 const els = {
   screen: document.getElementById('connect-screen'),
@@ -95,6 +96,7 @@ class TunnelClient {
   constructor() {
     this.pc = null;
     this.dc = null;
+    this.bulkDc = null;
     this.signaling = null;
     this.swPort = null;
     this.swWorker = null;
@@ -138,38 +140,73 @@ class TunnelClient {
     });
   }
 
-  async sendBinary(frame) {
-    if (!this.dc || this.dc.readyState !== 'open') {
+  sendOnChannelSyncOrAsync(ch, frame) {
+    if (!ch || ch.readyState !== 'open') {
       throw new Error('DataChannel is not open');
     }
-    while (this.dc.bufferedAmount > DC_HIGH_WATER) {
+    if (ch.bufferedAmount <= DC_HIGH_WATER) {
+      ch.send(frame);
+      this.stats.bytesSent += frame.byteLength;
+      return null;
+    }
+    return this.sendOnChannel(ch, frame);
+  }
+
+  async sendOnChannel(ch, frame) {
+    if (!ch || ch.readyState !== 'open') {
+      throw new Error('DataChannel is not open');
+    }
+    while (ch.bufferedAmount > DC_HIGH_WATER) {
       await new Promise((resolve) => {
         const onLow = () => {
-          this.dc?.removeEventListener('bufferedamountlow', onLow);
+          ch?.removeEventListener('bufferedamountlow', onLow);
           clearTimeout(t);
           resolve();
         };
-        const t = setTimeout(onLow, 10);
-        this.dc.addEventListener('bufferedamountlow', onLow, { once: true });
+        const t = setTimeout(onLow, 2);
+        ch.addEventListener('bufferedamountlow', onLow, { once: true });
       });
-      if (!this.dc || this.dc.readyState !== 'open') {
+      if (!ch || ch.readyState !== 'open') {
         throw new Error('DataChannel closed during backpressure');
       }
     }
-    this.dc.send(frame);
+    ch.send(frame);
     this.stats.bytesSent += frame.byteLength;
+  }
+
+  sendBinarySyncOrAsync(frame) {
+    return this.sendOnChannelSyncOrAsync(this.dc, frame);
+  }
+
+  sendBinary(frame) {
+    return this.sendOnChannel(this.dc, frame);
+  }
+
+  getBulkChannel() {
+    return this.bulkDc && this.bulkDc.readyState === 'open' ? this.bulkDc : this.dc;
   }
 
   handleSwMessage(msg) {
     if (msg.type === 'REQ') {
       this.stats.requests++;
-      this.forwardHttpRequest(msg).catch(() => {
+      try {
+        const maybePromise = this.forwardHttpRequest(msg);
+        if (maybePromise) {
+          maybePromise.catch(() => {
+            this.swPort?.postMessage({
+              type: 'RES_ERROR',
+              streamId: msg.streamId,
+              message: 'Peer connection closed',
+            });
+          });
+        }
+      } catch {
         this.swPort?.postMessage({
           type: 'RES_ERROR',
           streamId: msg.streamId,
           message: 'Peer connection closed',
         });
-      });
+      }
     } else if (msg.type === 'ABORT') {
       if (this.dc && this.dc.readyState === 'open') {
         this.dc.send(encodeFrame(FrameType.REQ_ABORT, msg.streamId));
@@ -177,31 +214,48 @@ class TunnelClient {
     }
   }
 
-  async forwardHttpRequest(msg) {
+  forwardHttpRequest(msg) {
     const body = msg.body ? new Uint8Array(msg.body) : null;
     const hasBody = body && body.byteLength > 0;
-    const headFrame = encodeJsonFrame(
-      FrameType.REQ_HEAD,
-      msg.streamId,
-      {
-        method: msg.method,
-        url: msg.url,
-        origin: msg.origin,
-        headers: msg.headers,
-      },
-      hasBody ? Flags.NONE : Flags.FIN
-    );
-    await this.sendBinary(headFrame);
+    const headObj = {
+      method: msg.method,
+      url: msg.url,
+      origin: msg.origin,
+      headers: msg.headers,
+    };
 
-    if (hasBody) {
-      for (let off = 0; off < body.byteLength; off += this.chunkSize) {
-        const end = Math.min(off + this.chunkSize, body.byteLength);
-        const isLast = end >= body.byteLength;
-        const slice = body.subarray(off, end);
-        await this.sendBinary(
-          encodeFrame(FrameType.REQ_BODY, msg.streamId, slice, isLast ? Flags.FIN : Flags.NONE)
-        );
-      }
+    if (!hasBody) {
+      return this.sendBinarySyncOrAsync(
+        encodeJsonFrame(FrameType.REQ_HEAD, msg.streamId, headObj, Flags.FIN)
+      );
+    }
+
+    // Single-frame fast-path for small request bodies (JSON POST/PUT/PATCH)
+    if (body.byteLength <= this.chunkSize - 2048) {
+      return this.sendBinarySyncOrAsync(
+        encodeFullFrame(FrameType.REQ_FULL, msg.streamId, headObj, body, Flags.FIN)
+      );
+    }
+
+    return this.forwardLargeRequest(msg.streamId, headObj, body);
+  }
+
+  async forwardLargeRequest(streamId, headObj, body) {
+    const pHead = this.sendBinarySyncOrAsync(
+      encodeJsonFrame(FrameType.REQ_HEAD, streamId, headObj, Flags.NONE)
+    );
+    if (pHead) await pHead;
+
+    const bulkCh = this.getBulkChannel();
+    for (let off = 0; off < body.byteLength; off += this.chunkSize) {
+      const end = Math.min(off + this.chunkSize, body.byteLength);
+      const isLast = end >= body.byteLength;
+      const slice = body.subarray(off, end);
+      const pChunk = this.sendOnChannelSyncOrAsync(
+        bulkCh,
+        encodeFrame(FrameType.REQ_BODY, streamId, slice, isLast ? Flags.FIN : Flags.NONE)
+      );
+      if (pChunk) await pChunk;
     }
   }
 
@@ -214,6 +268,35 @@ class TunnelClient {
       case FrameType.HELLO: {
         const hello = decodeJsonPayload(payload);
         if (hello?.chunkSize) this.chunkSize = hello.chunkSize;
+        break;
+      }
+      case FrameType.RES_FULL: {
+        // Zero-copy transfer of combined head+body frame straight to sw.js (1 IPC hop, 0 JSON decode here)
+        if (rawData instanceof ArrayBuffer) {
+          this.swPort?.postMessage(
+            {
+              type: 'RES_FULL',
+              streamId,
+              buf: rawData,
+              offset: payload.byteOffset,
+              length: payload.byteLength,
+            },
+            [rawData]
+          );
+        } else {
+          const copy = new Uint8Array(payload.byteLength);
+          copy.set(payload);
+          this.swPort?.postMessage(
+            {
+              type: 'RES_FULL',
+              streamId,
+              buf: copy.buffer,
+              offset: 0,
+              length: copy.byteLength,
+            },
+            [copy.buffer]
+          );
+        }
         break;
       }
       case FrameType.RES_HEAD: {
@@ -377,6 +460,18 @@ class TunnelClient {
     };
   }
 
+  bindBulkDataChannel(dc) {
+    this.bulkDc = dc;
+    dc.binaryType = 'arraybuffer';
+    dc.bufferedAmountLowThreshold = DC_LOW_WATER;
+    dc.onmessage = (ev) => {
+      this.handleDataChannelMessage(ev.data);
+    };
+    dc.onclose = () => {
+      if (this.bulkDc === dc) this.bulkDc = null;
+    };
+  }
+
   setupWsIframeBridge() {
     window.addEventListener('message', (ev) => {
       if (ev.origin !== window.location.origin) return;
@@ -506,6 +601,8 @@ class TunnelClient {
 
     const dc = pc.createDataChannel('p2p-localhost', { ordered: true });
     this.bindDataChannel(dc);
+    const bulkDc = pc.createDataChannel('p2p-bulk', { ordered: true });
+    this.bindBulkDataChannel(bulkDc);
 
     let remoteSet = false;
     let offerSent = false;

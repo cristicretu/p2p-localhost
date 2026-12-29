@@ -16,6 +16,7 @@
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 const WS_SHIM_TAG = new TextEncoder().encode('<script src="/_p2p/ws-shim.js"></script>');
+const textDecoder = new TextDecoder();
 
 let bridgePort = null;
 let bridgeWaiters = [];
@@ -101,6 +102,40 @@ function handleBridgeMessage(event) {
 
   const st = activeStreams.get(msg.streamId);
   if (!st) return;
+
+  if (msg.type === 'RES_FULL') {
+    activeStreams.delete(msg.streamId);
+    const payload = new Uint8Array(msg.buf, msg.offset || 0, msg.length ?? msg.buf.byteLength);
+    const headLen =
+      ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
+    const head = JSON.parse(textDecoder.decode(payload.subarray(4, 4 + headLen)));
+    const headers = new Headers();
+    if (Array.isArray(head.headers)) {
+      for (const [k, v] of head.headers) {
+        try { headers.append(k, v); } catch {}
+      }
+    }
+    const status = head.status || 200;
+    const statusText = head.statusText || '';
+    const noBody = st.method === 'HEAD' || NULL_BODY_STATUSES.has(status);
+    const resolveHead = st.resolveHead;
+    st.resolveHead = null;
+
+    if (noBody) {
+      resolveHead?.(new Response(null, { status, statusText, headers }));
+      return;
+    }
+
+    let bodyBytes = payload.subarray(4 + headLen);
+    const contentType = (headers.get('content-type') || '').toLowerCase();
+    if (st.canInjectShim && status === 200 && contentType.includes('text/html')) {
+      headers.delete('content-length');
+      bodyBytes = spliceWsShimBytes(bodyBytes);
+    }
+
+    resolveHead?.(new Response(bodyBytes, { status, statusText, headers }));
+    return;
+  }
 
   if (msg.type === 'RES_HEAD') {
     const headers = new Headers();
@@ -277,34 +312,11 @@ async function ensureBridgePort() {
   });
 }
 
-async function proxyFetch(request) {
-  let port;
-  try {
-    port = await ensureBridgePort();
-  } catch (err) {
-    return new Response(`p2p-localhost: ${err.message}`, {
-      status: 503,
-      statusText: 'Service Unavailable',
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
-    });
-  }
-
-  const url = new URL(request.url);
+function sendRequestOverPort(port, request, url, method, bodyBuf) {
   const streamId = nextStreamId++;
-  const method = request.method.toUpperCase();
   const headers = [];
   for (const [k, v] of request.headers.entries()) {
     headers.push([k, v]);
-  }
-
-  let bodyBuf = null;
-  if (method !== 'GET' && method !== 'HEAD') {
-    try {
-      const ab = await request.arrayBuffer();
-      if (ab.byteLength > 0) bodyBuf = ab;
-    } catch {
-      bodyBuf = null;
-    }
   }
 
   const canInjectShim =
@@ -342,6 +354,39 @@ async function proxyFetch(request) {
   return headPromise;
 }
 
+function proxyFetch(request, url) {
+  const method = request.method.toUpperCase();
+  // Synchronous fast-path for GET/HEAD when bridgePort is already attached (zero microtask hops)
+  if (bridgePort && (method === 'GET' || method === 'HEAD')) {
+    return sendRequestOverPort(bridgePort, request, url, method, null);
+  }
+
+  return (async () => {
+    let port;
+    try {
+      port = await ensureBridgePort();
+    } catch (err) {
+      return new Response(`p2p-localhost: ${err.message}`, {
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    let bodyBuf = null;
+    if (method !== 'GET' && method !== 'HEAD') {
+      try {
+        const ab = await request.arrayBuffer();
+        if (ab.byteLength > 0) bodyBuf = ab;
+      } catch {
+        bodyBuf = null;
+      }
+    }
+
+    return sendRequestOverPort(port, request, url, method, bodyBuf);
+  })();
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
@@ -358,5 +403,5 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(proxyFetch(req));
+  event.respondWith(proxyFetch(req, url));
 });

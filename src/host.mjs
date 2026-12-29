@@ -20,8 +20,10 @@ import {
   NULL_BODY_STATUSES,
   encodeFrame,
   encodeJsonFrame,
+  encodeFullFrame,
   decodeFrame,
   decodeJsonPayload,
+  decodeFullPayload,
   computeChunkSize,
 } from '../viewer/_p2p/protocol.js';
 import { randomToken, compressJson, decompressJson } from '../viewer/_p2p/crypto.js';
@@ -35,9 +37,10 @@ const DEFAULT_ICE_SERVERS = [
   'stun:stun1.l.google.com:19302',
 ];
 
-const DC_HIGH_WATER = 3 * 1024 * 1024; // 3 MiB
-const DC_LOW_WATER = 1 * 1024 * 1024; // 1 MiB
+const DC_HIGH_WATER = 512 * 1024; // 512 KiB (caps bulk queue depth so control/API frames never stall)
+const DC_LOW_WATER = 128 * 1024; // 128 KiB
 const STREAM_QUEUE_LIMIT = 32; // max queued frames per stream before pausing upstream res
+const MAX_COALESCE_BODY_BYTES = 56 * 1024; // coalesce small responses into 1 RES_FULL frame
 
 let sctpConfigured = false;
 function configureNativeWebRtc() {
@@ -45,9 +48,9 @@ function configureNativeWebRtc() {
   sctpConfigured = true;
   try {
     setSctpSettings({
-      recvBufferSize: 8 * 1024 * 1024,
-      sendBufferSize: 8 * 1024 * 1024,
-      maxChunksOnQueue: 8192,
+      recvBufferSize: 4 * 1024 * 1024,
+      sendBufferSize: 512 * 1024, // 512 KiB eliminates hidden usrsctp FIFO bufferbloat while preserving bulk speed
+      maxChunksOnQueue: 4096,
       initialCongestionWindow: 128,
       maxBurst: 128,
       delayedSackTime: 1,
@@ -122,8 +125,10 @@ class PeerTunnelSession {
     this.onClose = onClose;
 
     this.closed = false;
+    this.bulkDc = null; // Optional dedicated bulk DataChannel ('p2p-bulk') to eliminate HOL blocking
     this.chunkSize = computeChunkSize(dc.maxMessageSize?.() || 65536, chunkSizeCap);
     this.httpStreams = new Map(); // streamId -> { req, res, queue, paused, aborted, method, url, startedAt }
+    this.earlyReqBodies = new Map(); // streamId -> { chunks: Uint8Array[], fin: boolean }
     this.wsStreams = new Map(); // streamId -> WebSocket
     this.controlQueue = [];
     this.activeQueueIds = [];
@@ -180,8 +185,60 @@ class PeerTunnelSession {
     );
   }
 
+  attachBulkChannel(bulkDc) {
+    if (this.closed) {
+      try { bulkDc.close(); } catch {}
+      return;
+    }
+    this.bulkDc = bulkDc;
+    try {
+      bulkDc.setBufferedAmountLowThreshold(DC_LOW_WATER);
+    } catch {}
+    bulkDc.onBufferedAmountLow(() => {
+      try { this.pump(); } catch {}
+    });
+    bulkDc.onMessage((msg) => {
+      try {
+        const bytes =
+          msg instanceof Uint8Array
+            ? msg
+            : typeof msg === 'string'
+              ? Buffer.from(msg)
+              : new Uint8Array(msg);
+        this.stats.bytesIn += bytes.byteLength;
+        this.handleFrame(bytes);
+      } catch (err) {
+        this.onLog?.(`bulk frame error [${this.peerId}]: ${err.message}`);
+      }
+    });
+    bulkDc.onClosed(() => {
+      if (this.bulkDc === bulkDc) this.bulkDc = null;
+    });
+    this.pump();
+  }
+
+  getStreamChannel() {
+    return this.bulkDc && this.bulkDc.isOpen() ? this.bulkDc : this.dc;
+  }
+
   enqueueControl(frame) {
     if (this.closed) return;
+    // Fast-path: send directly on the dedicated control DataChannel without queue allocation
+    if (
+      this.controlQueue.length === 0 &&
+      this.dc.isOpen() &&
+      this.dc.bufferedAmount() < DC_HIGH_WATER
+    ) {
+      try {
+        this.dc.sendMessageBinary(frame);
+        this.stats.bytesOut += frame.byteLength;
+        return;
+      } catch (err) {
+        this.onLog?.(`send error [${this.peerId}]: ${err.message}`);
+        this.close();
+        return;
+      }
+    }
     this.controlQueue.push(frame);
     this.pump();
   }
@@ -190,6 +247,30 @@ class PeerTunnelSession {
     if (this.closed) return;
     const stream = this.httpStreams.get(streamId);
     if (!stream || stream.aborted) return;
+
+    const targetDc = this.getStreamChannel();
+    const canBypass =
+      this.activeQueueIds.length === 0 &&
+      stream.queue.length === 0 &&
+      (targetDc !== this.dc || this.controlQueue.length === 0) &&
+      targetDc.isOpen() &&
+      targetDc.bufferedAmount() < DC_HIGH_WATER;
+
+    if (canBypass) {
+      try {
+        targetDc.sendMessageBinary(frame);
+        this.stats.bytesOut += frame.byteLength;
+        if (stream.ended) {
+          this.httpStreams.delete(streamId);
+        }
+        return;
+      } catch (err) {
+        this.onLog?.(`send error [${this.peerId}]: ${err.message}`);
+        this.close();
+        return;
+      }
+    }
+
     stream.queue.push(frame);
     if (!this.queuedIdSet.has(streamId)) {
       this.queuedIdSet.add(streamId);
@@ -205,44 +286,53 @@ class PeerTunnelSession {
   pump() {
     if (this.closed || !this.dc.isOpen()) return;
 
-    while (this.dc.bufferedAmount() < DC_HIGH_WATER) {
-      let frame = null;
-
-      if (this.controlQueue.length > 0) {
-        frame = this.controlQueue.shift();
-      } else if (this.activeQueueIds.length > 0) {
-        const streamId = this.activeQueueIds.shift();
-        const stream = this.httpStreams.get(streamId);
-        if (!stream || stream.aborted || stream.queue.length === 0) {
-          this.queuedIdSet.delete(streamId);
-          continue;
-        }
-        frame = stream.queue.shift();
-        if (stream.queue.length > 0) {
-          this.activeQueueIds.push(streamId);
-        } else {
-          this.queuedIdSet.delete(streamId);
-          if (stream.ended) {
-            this.httpStreams.delete(streamId);
-          }
-        }
-        if (stream.paused && stream.res && stream.queue.length <= STREAM_QUEUE_LIMIT >> 1) {
-          stream.paused = false;
-          stream.res.resume();
-        }
-      } else {
-        break;
+    // 1. Drain high-priority control/small frames on primary control DataChannel
+    while (this.controlQueue.length > 0 && this.dc.bufferedAmount() < DC_HIGH_WATER) {
+      const frame = this.controlQueue.shift();
+      try {
+        this.dc.sendMessageBinary(frame);
+        this.stats.bytesOut += frame.byteLength;
+      } catch (err) {
+        this.onLog?.(`send error [${this.peerId}]: ${err.message}`);
+        this.close();
+        return;
       }
+    }
 
-      if (frame) {
-        try {
-          this.dc.sendMessageBinary(frame);
-          this.stats.bytesOut += frame.byteLength;
-        } catch (err) {
-          this.onLog?.(`send error [${this.peerId}]: ${err.message}`);
-          this.close();
-          return;
+    // 2. Drain streaming bulk chunks round-robin on bulk DataChannel (or fallback to primary)
+    const streamDc = this.getStreamChannel();
+    while (
+      this.activeQueueIds.length > 0 &&
+      streamDc.isOpen() &&
+      streamDc.bufferedAmount() < DC_HIGH_WATER &&
+      (streamDc !== this.dc || this.controlQueue.length === 0)
+    ) {
+      const streamId = this.activeQueueIds.shift();
+      const stream = this.httpStreams.get(streamId);
+      if (!stream || stream.aborted || stream.queue.length === 0) {
+        this.queuedIdSet.delete(streamId);
+        continue;
+      }
+      const frame = stream.queue.shift();
+      if (stream.queue.length > 0) {
+        this.activeQueueIds.push(streamId);
+      } else {
+        this.queuedIdSet.delete(streamId);
+        if (stream.ended) {
+          this.httpStreams.delete(streamId);
         }
+      }
+      if (stream.paused && stream.res && stream.queue.length <= STREAM_QUEUE_LIMIT >> 1) {
+        stream.paused = false;
+        stream.res.resume();
+      }
+      try {
+        streamDc.sendMessageBinary(frame);
+        this.stats.bytesOut += frame.byteLength;
+      } catch (err) {
+        this.onLog?.(`send error [${this.peerId}]: ${err.message}`);
+        this.close();
+        return;
       }
     }
 
@@ -252,7 +342,7 @@ class PeerTunnelSession {
       this.pumpTimer = setTimeout(() => {
         this.pumpTimer = null;
         this.pump();
-      }, 4);
+      }, 1);
       if (this.pumpTimer.unref) this.pumpTimer.unref();
     } else if (!hasPending && this.pumpTimer) {
       clearTimeout(this.pumpTimer);
@@ -265,8 +355,13 @@ class PeerTunnelSession {
 
     switch (type) {
       case FrameType.REQ_HEAD:
-        this.handleHttpReqHead(streamId, decodeJsonPayload(payload), (flags & Flags.FIN) !== 0);
+        this.handleHttpReqHead(streamId, decodeJsonPayload(payload), (flags & Flags.FIN) !== 0, null);
         break;
+      case FrameType.REQ_FULL: {
+        const { head, body } = decodeFullPayload(payload);
+        this.handleHttpReqHead(streamId, head, true, body);
+        break;
+      }
       case FrameType.REQ_BODY:
         this.handleHttpReqBody(streamId, payload, (flags & Flags.FIN) !== 0);
         break;
@@ -290,7 +385,7 @@ class PeerTunnelSession {
     }
   }
 
-  handleHttpReqHead(streamId, reqMeta, fin) {
+  handleHttpReqHead(streamId, reqMeta, fin, inlineBody = null) {
     this.stats.requests++;
     const startedAt = performance.now();
     const method = (reqMeta.method || 'GET').toUpperCase();
@@ -352,6 +447,9 @@ class PeerTunnelSession {
 
         const outHeaders = [];
         const rawHeaders = upstreamRes.rawHeaders || [];
+        let contentLength = -1;
+        let isEventStream = false;
+
         for (let i = 0; i < rawHeaders.length; i += 2) {
           const name = rawHeaders[i];
           const val = rawHeaders[i + 1];
@@ -359,7 +457,14 @@ class PeerTunnelSession {
           if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'x-frame-options') {
             continue;
           }
-          if (lower === 'location') {
+          if (lower === 'content-length') {
+            const parsed = Number(val);
+            if (Number.isInteger(parsed) && parsed >= 0) contentLength = parsed;
+            outHeaders.push([name, val]);
+          } else if (lower === 'content-type') {
+            if (val.toLowerCase().includes('text/event-stream')) isEventStream = true;
+            outHeaders.push([name, val]);
+          } else if (lower === 'location') {
             outHeaders.push([name, rewriteLocationHeader(val, this.targetHost, this.targetPort)]);
           } else if (lower === 'content-security-policy') {
             const sanitized = sanitizeCspForIframe(val);
@@ -372,40 +477,203 @@ class PeerTunnelSession {
         const status = upstreamRes.statusCode || 200;
         const statusText = upstreamRes.statusMessage || '';
         const noBody = method === 'HEAD' || NULL_BODY_STATUSES.has(status);
+        const headObj = { status, statusText, headers: outHeaders };
 
-        this.enqueueControl(
-          encodeJsonFrame(
-            FrameType.RES_HEAD,
-            streamId,
-            { status, statusText, headers: outHeaders },
-            noBody ? Flags.FIN : Flags.NONE
-          )
-        );
-
-        const elapsedMs = (performance.now() - startedAt).toFixed(1);
-        this.onLog?.(`${method} ${path} -> ${status} (${elapsedMs}ms)`);
+        if (this.onLog) {
+          const elapsedMs = (performance.now() - startedAt).toFixed(1);
+          this.onLog(`${method} ${path} -> ${status} (${elapsedMs}ms)`);
+        }
 
         if (noBody) {
+          this.enqueueControl(encodeJsonFrame(FrameType.RES_HEAD, streamId, headObj, Flags.FIN));
           stream.ended = true;
           upstreamRes.resume();
           this.httpStreams.delete(streamId);
           return;
         }
 
+        // Single-frame fast-path for small non-streaming responses (with OR without Content-Length).
+        // On localhost, small chunked responses (Vite/Express/Node writeHead+end) emit `data`+`end`
+        // on the same I/O tick. A setImmediate flush guarantees zero latency for slow streams, while
+        // SSE and known-large files bypass coalescing completely.
+        const maxCoalesce = Math.min(MAX_COALESCE_BODY_BYTES, this.chunkSize - 2048);
+        const canCoalesce =
+          !isEventStream && (contentLength < 0 || contentLength <= maxCoalesce);
+
+        if (canCoalesce) {
+          let smallChunks = [];
+          let smallBytes = 0;
+          let fellBackToStream = false;
+          let flushImmediate = null;
+
+          const switchToStreaming = () => {
+            if (fellBackToStream || stream.aborted || this.closed) return;
+            fellBackToStream = true;
+            if (flushImmediate) {
+              clearImmediate(flushImmediate);
+              flushImmediate = null;
+            }
+            this.enqueueControl(encodeJsonFrame(FrameType.RES_HEAD, streamId, headObj, Flags.NONE));
+            for (const prev of smallChunks) {
+              for (let off = 0; off < prev.byteLength; off += this.chunkSize) {
+                const slice = prev.subarray(off, Math.min(off + this.chunkSize, prev.byteLength));
+                this.enqueueStreamFrame(streamId, encodeFrame(FrameType.RES_BODY, streamId, slice, Flags.NONE));
+              }
+            }
+            smallChunks = null;
+          };
+
+          // If Content-Length is unknown (chunked), flush on next immediate if `end` didn't arrive on this tick.
+          if (contentLength < 0) {
+            flushImmediate = setImmediate(switchToStreaming);
+          }
+
+          upstreamRes.on('data', (chunk) => {
+            if (stream.aborted || this.closed) return;
+            const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+            if (!fellBackToStream) {
+              if (smallBytes + bytes.byteLength <= maxCoalesce) {
+                smallChunks.push(bytes);
+                smallBytes += bytes.byteLength;
+                return;
+              }
+              switchToStreaming();
+            }
+            for (let off = 0; off < bytes.byteLength; off += this.chunkSize) {
+              const slice = bytes.subarray(off, Math.min(off + this.chunkSize, bytes.byteLength));
+              this.enqueueStreamFrame(streamId, encodeFrame(FrameType.RES_BODY, streamId, slice, Flags.NONE));
+            }
+          });
+
+          upstreamRes.on('end', () => {
+            if (flushImmediate) {
+              clearImmediate(flushImmediate);
+              flushImmediate = null;
+            }
+            if (stream.aborted || this.closed) return;
+            stream.ended = true;
+            if (!fellBackToStream) {
+              let merged = null;
+              if (smallChunks.length === 1) {
+                merged = smallChunks[0];
+              } else if (smallChunks.length > 1) {
+                merged = Buffer.concat(smallChunks, smallBytes);
+              }
+              this.enqueueControl(encodeFullFrame(FrameType.RES_FULL, streamId, headObj, merged, Flags.FIN));
+              this.httpStreams.delete(streamId);
+            } else {
+              this.enqueueStreamFrame(streamId, encodeFrame(FrameType.RES_BODY, streamId, null, Flags.FIN));
+            }
+          });
+
+          upstreamRes.on('error', (err) => {
+            if (flushImmediate) {
+              clearImmediate(flushImmediate);
+              flushImmediate = null;
+            }
+            if (stream.aborted || this.closed) return;
+            stream.ended = true;
+            this.enqueueControl(
+              encodeJsonFrame(FrameType.RES_ERROR, streamId, {
+                code: err.code || 'UPSTREAM_ERROR',
+                message: err.message,
+              })
+            );
+            this.httpStreams.delete(streamId);
+          });
+          return;
+        }
+
+        // Streaming path (SSE, slow chunked responses, large files).
+        // For large known-length binary streams, assemble 128 KiB frames directly with an 8-byte
+        // leading header slot so there is zero double-copy and half as many SCTP/IPC hops.
+        this.enqueueControl(encodeJsonFrame(FrameType.RES_HEAD, streamId, headObj, Flags.NONE));
+        let remaining = contentLength >= 0 ? contentLength : -1;
+        let sentFin = false;
+        const batchLarge = !isEventStream && contentLength > this.chunkSize;
+        const HDR = 8;
+        let frameBuf = null;
+        let pendingLen = 0;
+
+        const flushPending = (forceFin = false) => {
+          if (pendingLen === 0 || !frameBuf) return;
+          let flags = forceFin ? Flags.FIN : Flags.NONE;
+          if (remaining > 0) {
+            remaining -= pendingLen;
+            if (remaining === 0) {
+              flags = Flags.FIN;
+              sentFin = true;
+              stream.ended = true;
+            }
+          }
+          if (forceFin) {
+            sentFin = true;
+            stream.ended = true;
+          }
+          frameBuf[0] = FrameType.RES_BODY;
+          frameBuf[1] = flags;
+          frameBuf[2] = 0;
+          frameBuf[3] = 0;
+          frameBuf[4] = (streamId >>> 24) & 0xff;
+          frameBuf[5] = (streamId >>> 16) & 0xff;
+          frameBuf[6] = (streamId >>> 8) & 0xff;
+          frameBuf[7] = streamId & 0xff;
+          const out = pendingLen === this.chunkSize ? frameBuf : frameBuf.subarray(0, HDR + pendingLen);
+          frameBuf = null;
+          pendingLen = 0;
+          this.enqueueStreamFrame(streamId, out);
+        };
+
         upstreamRes.on('data', (chunk) => {
           if (stream.aborted || this.closed) return;
           const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+          if (batchLarge && bytes.byteLength < this.chunkSize) {
+            let off = 0;
+            while (off < bytes.byteLength) {
+              if (!frameBuf) frameBuf = Buffer.allocUnsafe(HDR + this.chunkSize);
+              const space = this.chunkSize - pendingLen;
+              const take = Math.min(space, bytes.byteLength - off);
+              frameBuf.set(bytes.subarray(off, off + take), HDR + pendingLen);
+              pendingLen += take;
+              off += take;
+              if (pendingLen >= this.chunkSize) {
+                flushPending(false);
+              }
+            }
+            return;
+          }
+          if (pendingLen > 0) flushPending(false);
+
           if (bytes.byteLength <= this.chunkSize) {
+            let flags = Flags.NONE;
+            if (remaining > 0) {
+              remaining -= bytes.byteLength;
+              if (remaining === 0) {
+                flags = Flags.FIN;
+                sentFin = true;
+                stream.ended = true;
+              }
+            }
             this.enqueueStreamFrame(
               streamId,
-              encodeFrame(FrameType.RES_BODY, streamId, bytes, Flags.NONE)
+              encodeFrame(FrameType.RES_BODY, streamId, bytes, flags)
             );
           } else {
             for (let off = 0; off < bytes.byteLength; off += this.chunkSize) {
-              const slice = bytes.subarray(off, Math.min(off + this.chunkSize, bytes.byteLength));
+              const end = Math.min(off + this.chunkSize, bytes.byteLength);
+              const slice = bytes.subarray(off, end);
+              let flags = Flags.NONE;
+              if (remaining > 0) {
+                remaining -= slice.byteLength;
+                if (remaining === 0) {
+                  flags = Flags.FIN;
+                  sentFin = true;
+                  stream.ended = true;
+                }
+              }
               this.enqueueStreamFrame(
                 streamId,
-                encodeFrame(FrameType.RES_BODY, streamId, slice, Flags.NONE)
+                encodeFrame(FrameType.RES_BODY, streamId, slice, flags)
               );
             }
           }
@@ -413,8 +681,11 @@ class PeerTunnelSession {
 
         upstreamRes.on('end', () => {
           if (stream.aborted || this.closed) return;
+          if (pendingLen > 0) flushPending(true);
           stream.ended = true;
-          this.enqueueStreamFrame(streamId, encodeFrame(FrameType.RES_BODY, streamId, null, Flags.FIN));
+          if (!sentFin) {
+            this.enqueueStreamFrame(streamId, encodeFrame(FrameType.RES_BODY, streamId, null, Flags.FIN));
+          }
         });
 
         upstreamRes.on('error', (err) => {
@@ -446,14 +717,41 @@ class PeerTunnelSession {
       this.httpStreams.delete(streamId);
     });
 
-    if (fin) {
+    if (inlineBody && inlineBody.byteLength > 0) {
+      upstreamReq.end(Buffer.from(inlineBody.buffer, inlineBody.byteOffset, inlineBody.byteLength));
+    } else if (fin) {
       upstreamReq.end();
+    } else {
+      // Drain any REQ_BODY chunks that arrived slightly earlier on the parallel bulk channel
+      const early = this.earlyReqBodies.get(streamId);
+      if (early) {
+        this.earlyReqBodies.delete(streamId);
+        for (const chunk of early.chunks) {
+          if (chunk.byteLength > 0) upstreamReq.write(chunk);
+        }
+        if (early.fin) upstreamReq.end();
+      }
     }
   }
 
   handleHttpReqBody(streamId, payload, fin) {
     const stream = this.httpStreams.get(streamId);
-    if (!stream || stream.aborted || !stream.req) return;
+    if (!stream) {
+      // May have arrived on bulk channel a microsecond before REQ_HEAD on control channel
+      let early = this.earlyReqBodies.get(streamId);
+      if (!early) {
+        early = { chunks: [], fin: false };
+        this.earlyReqBodies.set(streamId, early);
+      }
+      if (payload.byteLength > 0) {
+        const copy = Buffer.allocUnsafe(payload.byteLength);
+        copy.set(payload);
+        early.chunks.push(copy);
+      }
+      if (fin) early.fin = true;
+      return;
+    }
+    if (stream.aborted || !stream.req) return;
     if (payload.byteLength > 0) {
       stream.req.write(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength));
     }
@@ -582,10 +880,12 @@ class PeerTunnelSession {
       try { s.res?.destroy(); } catch {}
     }
     this.httpStreams.clear();
+    this.earlyReqBodies.clear();
     for (const [, entry] of this.wsStreams) {
       try { entry.ws.close(); } catch {}
     }
     this.wsStreams.clear();
+    try { this.bulkDc?.close(); } catch {}
     try { this.dc.close(); } catch {}
     try { this.pc.close(); } catch {}
     this.onClose?.(this.peerId);
@@ -602,8 +902,8 @@ export async function startHost({
   key = randomToken(32),
   signalUrl = null,
   iceServers = DEFAULT_ICE_SERVERS,
-  chunkSizeCap = 65536,
-  onLog = () => {},
+  chunkSizeCap = 131072,
+  onLog = null,
   onPeerConnect = () => {},
   onPeerDisconnect = () => {},
 }) {
@@ -675,6 +975,7 @@ export async function startHost({
     const entry = {
       pc,
       session: null,
+      pendingBulkDc: null,
       remoteSet: false,
       answerSdp: null,
       localCandidates: [],
@@ -704,6 +1005,21 @@ export async function startHost({
 
     pc.onDataChannel((dc) => {
       try {
+        const label = dc.getLabel?.() || 'p2p-localhost';
+        if (label === 'p2p-bulk') {
+          const attachBulk = () => {
+            if (closed) return;
+            if (entry.session) {
+              entry.session.attachBulkChannel(dc);
+            } else {
+              entry.pendingBulkDc = dc;
+            }
+          };
+          if (dc.isOpen()) attachBulk();
+          else dc.onOpen(attachBulk);
+          return;
+        }
+
         const attach = () => {
           if (entry.session || closed) return;
           const pair = (() => {
@@ -723,6 +1039,10 @@ export async function startHost({
               onPeerDisconnect(id);
             },
           });
+          if (entry.pendingBulkDc) {
+            entry.session.attachBulkChannel(entry.pendingBulkDc);
+            entry.pendingBulkDc = null;
+          }
           onPeerConnect(peerId, {
             chunkSize: entry.session.chunkSize,
             candidatePair: pair,
@@ -734,14 +1054,14 @@ export async function startHost({
           dc.onOpen(attach);
         }
       } catch (err) {
-        onLog(`onDataChannel error: ${err.message}`);
+        onLog?.(`onDataChannel error: ${err.message}`);
       }
     });
 
     pc.onStateChange((state) => {
       if (state === 'failed' || state === 'closed') {
         if (!entry.session && state === 'failed') {
-          onLog(`peer ${peerId} ICE failed (likely symmetric NAT or UDP disabled in browser)`);
+          onLog?.(`peer ${peerId} ICE failed (likely symmetric NAT or UDP disabled in browser)`);
         }
         entry.session?.close();
         peers.delete(peerId);
@@ -756,7 +1076,7 @@ export async function startHost({
       }
       entry.pendingCandidates.length = 0;
     } catch (err) {
-      onLog(`setRemoteDescription failed [${peerId}]: ${err.message}`);
+      onLog?.(`setRemoteDescription failed [${peerId}]: ${err.message}`);
       try { pc.close(); } catch {}
       peers.delete(peerId);
     }
@@ -807,7 +1127,7 @@ export async function startManualHost({
   targetHost = '127.0.0.1',
   targetPort,
   iceServers = [],
-  chunkSizeCap = 65536,
+  chunkSizeCap = 131072,
   gatherTimeoutMs = 1200,
   onLog = () => {},
   onPeerConnect = () => {},

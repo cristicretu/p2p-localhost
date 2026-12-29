@@ -5,8 +5,10 @@ import {
   Flags,
   encodeFrame,
   encodeJsonFrame,
+  encodeFullFrame,
   decodeFrame,
   decodeJsonPayload,
+  decodeFullPayload,
   encodePingPayload,
   decodePingPayload,
   computeChunkSize,
@@ -56,6 +58,30 @@ test('JSON and ping frame round-trips', () => {
   const ping = encodeFrame(FrameType.PING, 0, encodePingPayload(ts));
   const decPing = decodeFrame(ping);
   assert.equal(decodePingPayload(decPing.payload), ts);
+});
+
+test('REQ_FULL / RES_FULL combined frame round-trips cleanly with binary body and byteOffset', () => {
+  const head = { status: 200, statusText: 'OK', headers: [['content-type', 'application/octet-stream']] };
+  const body = new Uint8Array([0, 1, 2, 127, 128, 255]);
+  const frame = encodeFullFrame(FrameType.RES_FULL, 42, head, body, Flags.FIN);
+
+  const slab = Buffer.alloc(frame.byteLength + 29, 0xee);
+  Buffer.from(frame).copy(slab, 11);
+  const sliced = slab.subarray(11, 11 + frame.byteLength);
+
+  const dec = decodeFrame(sliced);
+  assert.equal(dec.type, FrameType.RES_FULL);
+  assert.equal(dec.streamId, 42);
+  assert.equal(dec.flags, Flags.FIN);
+  const full = decodeFullPayload(dec.payload);
+  assert.deepEqual(full.head, head);
+  assert.deepEqual(Array.from(full.body), Array.from(body));
+
+  // Empty body round-trip
+  const emptyFrame = encodeFullFrame(FrameType.RES_FULL, 43, head, null, Flags.FIN);
+  const emptyDec = decodeFullPayload(decodeFrame(emptyFrame).payload);
+  assert.deepEqual(emptyDec.head, head);
+  assert.equal(emptyDec.body.byteLength, 0);
 });
 
 test('computeChunkSize respects bounds', () => {
