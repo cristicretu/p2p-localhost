@@ -1,0 +1,56 @@
+{
+  "name": "p2p-localhost",
+  "version": "0.1.0",
+  "description": "Zero-server localhost tunnel over WebRTC DataChannel and browser Service Worker",
+  "type": "module",
+  "author": "Cristian Cretu",
+  "license": "MIT",
+  "homepage": "https://github.com/cristicretu/p2p-localhost#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cristicretu/p2p-localhost.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cristicretu/p2p-localhost/issues"
+  },
+  "files": [
+    "bin",
+    "src",
+    "viewer",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "p2p-localhost": "./bin/p2p-localhost.mjs"
+  },
+  "exports": {
+    ".": "./src/host.mjs",
+    "./protocol": "./viewer/_p2p/protocol.js"
+  },
+  "scripts": {
+    "start": "node bin/p2p-localhost.mjs",
+    "demo": "node demo/server.mjs",
+    "test:unit": "node --test test/protocol.test.mjs",
+    "test:e2e": "node test/e2e.test.mjs",
+    "test": "node --test test/protocol.test.mjs && node test/e2e.test.mjs",
+    "bench": "node test/bench.mjs"
+  },
+  "keywords": [
+    "webrtc",
+    "service-worker",
+    "localhost",
+    "tunnel",
+    "p2p",
+    "ngrok",
+    "datachannel"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "node-datachannel": "^0.33.7"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.59.1"
+  }
+}
