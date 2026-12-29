@@ -176,12 +176,17 @@ async function connectMqttRaceSignaling({
   timeoutMs,
 }) {
   const activeClients = [];
+  const allClients = new Set();
   let closed = false;
 
   const attempts = brokers.map((url) =>
     connectMqttWs(url, subTopic, {
       timeoutMs,
       autoReconnect,
+      onSocket(client) {
+        allClients.add(client);
+        if (closed) client.close();
+      },
       onMessage(_topic, message) {
         handleEncrypted(message);
       },
@@ -220,7 +225,8 @@ async function connectMqttRaceSignaling({
     close() {
       if (closed) return;
       closed = true;
-      for (const c of activeClients) c.close();
+      for (const c of allClients) c.close();
+      allClients.clear();
       activeClients.length = 0;
     },
   };

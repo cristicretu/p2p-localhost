@@ -150,7 +150,7 @@ export const DEFAULT_PUBLIC_MQTT_BROKERS = [
 export function connectMqttWs(
   brokerUrl,
   topic,
-  { onMessage, onError, onReconnect, autoReconnect = false, timeoutMs = 6000 } = {}
+  { onMessage, onError, onReconnect, onSocket, autoReconnect = false, timeoutMs = 6000 } = {}
 ) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -188,6 +188,7 @@ export function connectMqttWs(
       const clientId = `p2plh_${Math.random().toString(36).slice(2, 12)}`;
       ws = new WebSocket(brokerUrl, 'mqtt');
       ws.binaryType = 'arraybuffer';
+      onSocket?.(api);
 
       const timer = isInitial
         ? setTimeout(() => {
