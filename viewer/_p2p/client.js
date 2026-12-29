@@ -18,7 +18,7 @@ import {
   encodePingPayload,
   decodePingPayload,
 } from './protocol.js';
-import { randomToken, compressJson, decompressJson, fromBase64Url } from './crypto.js';
+import { randomToken, compressJson, decompressJson, toBase64Url, fromBase64Url } from './crypto.js';
 import { connectSignaling } from './signaling.js';
 
 const DEFAULT_ICE_SERVERS = [
@@ -73,6 +73,23 @@ function parseHashConfig() {
     };
   }
   return { mode: 'empty' };
+}
+
+/**
+ * How the host recognises this browser after a reload, so whoever signed in stays signed in. Different for every link,
+ * and only ever sent through the peer connection: everyone with the link can read the signaling.
+ */
+async function guestId(link) {
+  const KEY = 'p2p-localhost-guest';
+  let secret = null;
+  try {
+    secret = window.localStorage.getItem(KEY);
+    if (!secret) window.localStorage.setItem(KEY, (secret = randomToken(32)));
+  } catch {
+    secret ||= randomToken(32); // Storage is blocked: recognised until the next reload
+  }
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${secret} ${link}`));
+  return toBase64Url(new Uint8Array(hash));
 }
 
 async function registerServiceWorker() {
@@ -224,6 +241,23 @@ class TunnelClient {
     }
   }
 
+  /**
+   * What the page's scripts can see and the browser would send. This document sits at "/", so the cookies of a folder
+   * come from the app's own page when the request goes there. The host knows about the hidden ones.
+   */
+  cookiesFor(url) {
+    const cookies = document.cookie;
+    try {
+      const page = els.appFrame.contentDocument;
+      const folder = page.location.pathname.replace(/[^/]*$/, '');
+      if (folder === '/' || !url.startsWith(folder)) return cookies;
+      const known = new Set(cookies.split('; '));
+      return [...page.cookie.split('; ').filter((c) => !known.has(c)), cookies].filter(Boolean).join('; ');
+    } catch {
+      return cookies; // The app went to another website
+    }
+  }
+
   forwardHttpRequest(msg) {
     const body = msg.body ? new Uint8Array(msg.body) : null;
     const hasBody = body && body.byteLength > 0;
@@ -232,6 +266,8 @@ class TunnelClient {
       url: msg.url,
       origin: msg.origin,
       headers: msg.headers,
+      // false: without cookies at all. null: send none, but keep the ones that come back
+      cookies: msg.credentials && (msg.fromElsewhere ? null : this.cookiesFor(msg.url)),
     };
 
     if (!hasBody) {
@@ -275,6 +311,13 @@ class TunnelClient {
     const { type, flags, meta, streamId, payload } = decodeFrame(bytes);
 
     switch (type) {
+      case FrameType.SET_COOKIES:
+        for (const cookie of decodeJsonPayload(payload)) {
+          // Not every browser takes a secure cookie on http://localhost
+          const plain = window.location.protocol === 'http:' && !cookie.startsWith('__');
+          document.cookie = plain ? cookie.replace(/; secure$/, '') : cookie;
+        }
+        break;
       case FrameType.HELLO: {
         const hello = decodeJsonPayload(payload);
         if (hello?.chunkSize) this.chunkSize = hello.chunkSize;
@@ -535,6 +578,7 @@ class TunnelClient {
           encodeJsonFrame(FrameType.WS_OPEN, streamId, {
             path: data.path || '/',
             protocols: data.protocols || [],
+            cookies: data.cookies,
           })
         );
       } else {
@@ -570,12 +614,14 @@ class TunnelClient {
 
     await this.attachSwBridge(reg);
 
+    const guest = await guestId(cfg.room || cfg.offerCode);
     if (cfg.mode === 'manual') {
       await this.connectManual(cfg.offerCode);
     } else {
       await this.connectAuto(cfg);
     }
 
+    this.dc.send(encodeJsonFrame(FrameType.HELLO, 0, { guest }));
     this.state = 'connected';
     els.manualBox.hidden = true;
     els.screen.hidden = true;

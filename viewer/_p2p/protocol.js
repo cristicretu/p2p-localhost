@@ -37,6 +37,7 @@ export const FrameType = Object.freeze({
   PING: 0x30,
   PONG: 0x31,
   HELLO: 0x32,
+  SET_COOKIES: 0x33,
 });
 
 export const Flags = Object.freeze({

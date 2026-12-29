@@ -15,7 +15,8 @@
  * 10. Manual zero-relay copy/paste SDP mode works completely offline (0 signaling, 0 STUN).
  * 11. Several links open in one browser each keep to their own server, also after the worker restarts.
  * 12. The CLI shares a server that listens on localhost (::1 on a Mac), finds a free viewer port, and stops with a guest connected.
- * 13. Live public internet MQTT-over-WSS zero-server signaling works end-to-end.
+ * 13. Signing in works as it does without a tunnel, each guest for themselves, and lasts through a reload.
+ * 14. Live public internet MQTT-over-WSS zero-server signaling works end-to-end.
  */
 
 import assert from 'node:assert/strict';
@@ -26,10 +27,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { chromium } from 'playwright-core';
+import * as playwright from 'playwright-core';
 import { startDemoServer } from '../demo/server.mjs';
 import { startStaticViewerServer } from '../src/static-viewer.mjs';
 import { startHost, startManualHost, cleanupWebRtc } from '../src/host.mjs';
+
+const { chromium } = playwright;
+const ENGINE = process.env.BROWSER || 'chromium'; // or webkit, firefox
 
 export function findChromiumExecutable() {
   try {
@@ -150,6 +154,7 @@ async function runCoreSuite(browser, { modeLabel, usePublicMqtt = false }) {
       if (doc.readyState !== 'complete') {
         await new Promise((r) => frame.addEventListener('load', r, { once: true }));
       }
+      for (let i = 0; i < 40 && document.title !== doc.title; i++) await new Promise((r) => setTimeout(r, 25));
       return {
         parentTitle: document.title,
         h1,
@@ -622,8 +627,12 @@ async function runSeveralLinksTest(browser) {
       assert.equal(who, apps[i].name);
     });
 
-    const everyone = (fn, path) =>
-      Promise.all(pages.map(async (p, i) => { await inApp(p, fn); await showing(p, apps[i].name, path); }));
+    // Only Chrome can tell two pages apart that go to the same path in the same instant
+    const everyone = async (fn, path) => {
+      const go = async (p, i) => { await inApp(p, fn); await showing(p, apps[i].name, path); };
+      if (ENGINE === 'chromium') return Promise.all(pages.map(go));
+      for (const [i, p] of pages.entries()) await go(p, i);
+    };
     await everyone((win) => win.document.querySelector('a').click(), '/next');
     await everyone((win) => { win.document.querySelector('p').textContent = ''; win.location.reload(); }, '/next');
     await everyone((win) => { win.location.href = '/third'; }, '/third');
@@ -632,11 +641,13 @@ async function runSeveralLinksTest(browser) {
     assert.deepEqual(await names(pages), ['one', 'two']);
 
     // The browser stops an idle worker, which then has to find everyone again
-    const cdp = await context.newCDPSession(pages[0]);
-    await cdp.send('ServiceWorker.enable');
-    await cdp.send('ServiceWorker.stopAllWorkers');
-    assert.deepEqual(await names(pages), ['one', 'two'], 'after the worker restarted');
-    await cdp.send('ServiceWorker.stopAllWorkers');
+    if (ENGINE === 'chromium') {
+      const cdp = await context.newCDPSession(pages[0]);
+      await cdp.send('ServiceWorker.enable');
+      await cdp.send('ServiceWorker.stopAllWorkers');
+      assert.deepEqual(await names(pages), ['one', 'two'], 'after the worker restarted');
+      await cdp.send('ServiceWorker.stopAllWorkers');
+    }
     await everyone((win) => win.document.querySelector('a').click(), '/next');
 
     // Closing the newest leaves the other alone
@@ -646,6 +657,159 @@ async function runSeveralLinksTest(browser) {
   } finally {
     await context.close();
     for (const a of apps) { a.host.close(); a.server.closeAllConnections(); a.server.close(); }
+    await viewer.close();
+  }
+}
+
+/** Does the same things on the server itself and through a link, and compares which cookies arrive. */
+async function runSignInTest(browser) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const { pathname } = new URL(req.url, 'http://app');
+    const cookie = req.headers.cookie || '';
+    if (pathname !== '/favicon.ico') seen.push(`${req.method} ${pathname} [${cookie.split('; ').sort().join('; ')}]`);
+    const user = /(?:^|; )sid=(\w+)/.exec(cookie)?.[1];
+    if (pathname === '/login') {
+      let body = '';
+      req.on('data', (d) => (body += d)).on('end', () => {
+        const name = new URLSearchParams(body).get('user');
+        res.setHeader('set-cookie', [
+          `sid=${name}; Path=/; HttpOnly; Secure; SameSite=Lax`,
+          `csrf=token-${name}; Path=/; Max-Age=3600`,
+          'area=1; Path=/admin; HttpOnly',
+          'note=1; Path=/admin',
+        ]);
+        res.writeHead(302, { location: '/admin/home' });
+        res.end();
+      });
+      return;
+    }
+    if (pathname === '/logout') {
+      res.setHeader('set-cookie', ['sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT', 'csrf=; Path=/; Max-Age=0']);
+      return res.end('bye');
+    }
+    if (pathname.startsWith('/api/')) return res.end(cookie);
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<h1>${user || 'nobody'}</h1><script>window.atStart = document.cookie</script>
+      <form method="post" action="/login"><input name="user"></form>`);
+  });
+  const upgrades = [];
+  const live = [];
+  server.on('upgrade', (req, socket) => {
+    live.push(socket);
+    upgrades.push({ cookie: (req.headers.cookie || '').split('; ').sort().join('; '), origin: req.headers.origin });
+    const accept = crypto.createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.on('error', () => {});
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
+  await new Promise((ok) => server.listen(0, 'localhost', ok));
+  const { port } = server.address();
+  const viewer = await startStaticViewerServer({ host: 'localhost', port: 0, enableLocalSignal: true });
+  const host = await startHost({ targetPort: port, signalUrl: viewer.signalUrl, iceServers: [] });
+  const link = host.buildShareUrl(viewer.origin);
+  const contexts = [];
+  const open = async (url) => {
+    const context = await browser.newContext();
+    contexts.push(context);
+    const page = await context.newPage();
+    await page.goto(url);
+    return page;
+  };
+  const appOf = async (page) => {
+    if (!page.url().includes('#')) return page.mainFrame();
+    await page.waitForFunction(() => document.getElementById('app-frame').contentDocument?.querySelector('h1'), null, { timeout: 8000 });
+    return page.frame({ url: (u) => u.hash === '' && u.origin === new URL(page.url()).origin });
+  };
+  const userIs = async (page, name) => {
+    for (let i = 0; i < 100; i++) {
+      const now = await (await appOf(page)).evaluate(() => document.querySelector('h1')?.textContent).catch(() => null);
+      if (now === name) return;
+      await new Promise((ok) => setTimeout(ok, 50));
+    }
+    assert.fail(`${name} is not who the page shows`);
+  };
+  const signIn = async (page, name) => {
+    await (await appOf(page)).evaluate((n) => {
+      document.querySelector('input').value = n;
+      document.querySelector('form').submit();
+    }, name);
+    await userIs(page, name);
+  };
+
+  const steps = async (page) => {
+    await userIs(page, 'nobody');
+    seen.length = 0;
+    upgrades.length = 0;
+    await signIn(page, 'ana');
+    const inPage = await (await appOf(page)).evaluate(async () => {
+      const get = (path, init) => fetch(path, init).then((r) => r.text()).then((t) => t.split('; ').sort().join('; '));
+      const out = { atStart: window.atStart.split('; ').sort().join('; ') };
+      out.folder = await get('/admin/../api/one');
+      document.cookie = 'mine=1; path=/';
+      document.cookie = 'near=1';
+      out.own = await get('/api/two');
+      await get('/admin/data');
+      document.cookie = 'mine=; path=/; max-age=0';
+      document.cookie = 'sid=forged; path=/';
+      out.removed = await get('/api/three');
+      out.omit = await get('/api/four', { credentials: 'omit' });
+      out.many = new Set(await Promise.all(Array.from({ length: 40 }, () => get('/api/many')))).size;
+      const ws = new WebSocket(`ws://${location.host}/admin/live`);
+      await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = ws.onclose = no; });
+      out.logout = await get('/logout');
+      out.after = await get('/api/five');
+      out.atEnd = document.cookie;
+      return out;
+    });
+    return { inPage, seen: [...seen], upgrades: upgrades.map((u) => u.cookie) };
+  };
+
+  try {
+    const direct = await steps(await open(`http://localhost:${port}/`));
+    const page = await open(link);
+    assert.deepEqual(await steps(page), direct);
+    assert.equal(direct.inPage.own, 'csrf=token-ana; mine=1; sid=ana');
+    assert.equal(upgrades[0].origin, `http://localhost:${port}`);
+
+    // Two people at once, and a reload
+    const other = await open(link);
+    await Promise.all([signIn(page, 'bo'), signIn(other, 'cy')]);
+    await Promise.all([page.reload(), other.reload()]);
+    await Promise.all([userIs(page, 'bo'), userIs(other, 'cy')]);
+    await userIs(await open(link), 'nobody');
+
+    // Another tab of the same browser is signed in too
+    const tab = await page.context().newPage();
+    await tab.goto(link);
+    await userIs(tab, 'bo');
+
+    // A form on another website can't act for them, but one of the app's own can, also when it hides where it is
+    const elsewhere = `http://127.0.0.1:${viewer.port}/_p2p/protocol.js`;
+    for (const [from, policy, cookies] of [
+      [elsewhere, 'origin', ''],
+      [elsewhere, 'no-referrer', ''],
+      [new URL('/admin/home', viewer.origin).href, 'no-referrer', 'area=1; csrf=token-bo; note=1; sid=bo'],
+    ]) {
+      const sender = await page.context().newPage();
+      await sender.goto(from);
+      seen.length = 0;
+      await sender.evaluate(([action, content]) => {
+        document.head.append(Object.assign(document.createElement('meta'), { name: 'referrer', content }));
+        const form = Object.assign(document.createElement('form'), { method: 'post', action });
+        document.body.append(form);
+        form.submit();
+      }, [new URL('/admin/transfer', viewer.origin).href, policy]);
+      for (let i = 0; i < 100 && !seen.length; i++) await new Promise((ok) => setTimeout(ok, 50));
+      assert.deepEqual(seen, [`POST /admin/transfer [${cookies}]`], `${from} ${policy}`);
+      await sender.close();
+    }
+    console.log('PASS [sign in] the server gets the same cookies as without a tunnel, per guest, also after a reload');
+  } finally {
+    for (const context of contexts) await context.close();
+    host.close();
+    for (const socket of live) socket.destroy();
+    server.closeAllConnections();
+    server.close();
     await viewer.close();
   }
 }
@@ -688,17 +852,20 @@ async function runCliTest(browser) {
 }
 
 async function main() {
-  const executablePath = findChromiumExecutable();
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const executablePath = ENGINE === 'chromium' ? findChromiumExecutable() : undefined;
+  const browser = await playwright[ENGINE].launch({ executablePath, headless: true });
   try {
-    await runCoreSuite(browser, { modeLabel: 'local-signal', usePublicMqtt: false });
-    await runMultiPeerAnd502Test(browser);
-    await runSeveralLinksTest(browser);
-    await runCliTest(browser);
-    await runManualZeroRelayTest(browser);
-    if (!process.env.SKIP_PUBLIC_SIGNAL) {
-      await runCoreSuite(browser, { modeLabel: 'public-mqtt-wss', usePublicMqtt: true });
-    }
+    const parts = {
+      core: () => runCoreSuite(browser, { modeLabel: 'local-signal', usePublicMqtt: false }),
+      peers: () => runMultiPeerAnd502Test(browser),
+      links: () => runSeveralLinksTest(browser),
+      signin: () => runSignInTest(browser),
+      cli: () => runCliTest(browser),
+      manual: () => runManualZeroRelayTest(browser),
+      public: () => !process.env.SKIP_PUBLIC_SIGNAL && runCoreSuite(browser, { modeLabel: 'public-mqtt-wss', usePublicMqtt: true }),
+    };
+    const only = process.env.ONLY?.split(',');
+    for (const [name, run] of Object.entries(parts)) if (!only || only.includes(name)) await run();
   } finally {
     await browser.close();
     cleanupWebRtc();

@@ -73,5 +73,5 @@ cleanupWebRtc();
 
 - **Node 22+** is required (uses built-in `WebSocket`, `crypto.subtle`, and `CompressionStream`).
 - **HTTPS required for remote Service Workers**: remote viewers must load `viewer/` from an `https://` root origin (`http://localhost` works locally).
-- **HttpOnly `Set-Cookie`**: Service Worker synthetic `Response` objects cannot set `Set-Cookie` per Fetch spec (`Authorization`, `localStorage`, `sessionStorage`, and JS `document.cookie` work normally).
+- **Cookies**: Sign-ins work, including `HttpOnly` cookies: the host keeps them in memory, separately for every guest, until it stops. A self-hosted `viewer/` from before 0.1.2 needs to be uploaded again for sign-ins to last through a reload.
 - **WebSockets**: Same-origin `ws://`/`wss://` URLs targeting `location.host` are tunneled automatically via `/_p2p/ws-shim.js`.

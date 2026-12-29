@@ -29,6 +29,7 @@ import {
   parseMqttPackets,
 } from '../viewer/_p2p/mqtt-ws.js';
 import { rewriteLocationHeader, sanitizeCspForIframe } from '../src/host.mjs';
+import { CookieJar, CookieJars } from '../src/cookies.mjs';
 
 test('binary frame encode/decode preserves header, payload, and pooled Buffer byteOffset', () => {
   const payload = new Uint8Array([1, 2, 3, 4, 250, 255]);
@@ -167,4 +168,55 @@ test('header sanitization rewrites localhost Location and strips frame-ancestors
     sanitizeCspForIframe("default-src 'self'; frame-ancestors 'none'; img-src *"),
     "default-src 'self'; img-src *"
   );
+});
+
+test('the cookie jar keeps, scopes, expires and removes cookies like a browser', () => {
+  const jar = new CookieJar();
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const store = (line, path = '/') => jar.store(line, path, now);
+  const header = (path = '/', visible, at = now) => jar.header(path, visible, at);
+
+  // The page never hears of an HttpOnly cookie, and gets the others in a form document.cookie takes
+  assert.equal(store('sid=a=b==; Path=/; HttpOnly; Secure; SameSite=Lax'), null);
+  assert.equal(store('theme=dark; path=/; Max-Age=60; SameSite=Lax'), 'theme=dark; path=/; expires=Thu, 01 Jan 2026 00:01:00 GMT');
+  assert.equal(header(), 'sid=a=b==; theme=dark');
+  assert.equal(header('/', undefined, now + 61e3), 'sid=a=b==');
+
+  // The browser has the last word on what scripts can see, but can't pass off a hidden one
+  assert.equal(header('/', 'theme=light; other=1; sid=forged'), 'sid=a=b==; theme=light; other=1');
+  assert.equal(header('/', ''), 'sid=a=b==');
+
+  // Folders, with and without a Path. "/admin" is not "/administrator"
+  store('adm=1; Path=/admin; HttpOnly');
+  store('here=1', '/shop/cart/add?x=/y/z');
+  assert.equal(header('/admin?x', ''), 'adm=1; sid=a=b==');
+  assert.equal(header('/administrator', ''), 'sid=a=b==');
+  assert.equal(header('/shop/cart', 'theme=light'), 'here=1; sid=a=b==; theme=light');
+  assert.equal(header('/shop', ''), 'sid=a=b==');
+
+  // The ways servers remove one: PHP and Rails style dates, and Max-Age, which wins over Expires
+  for (const end of ['expires=Thu, 01-Jan-1970 00:00:01 GMT', 'Max-Age=0', 'Max-Age=-1; Expires=Fri, 01 Jan 2038 00:00:00 GMT']) {
+    store('sid=x; Path=/; HttpOnly');
+    assert.match(header(), /sid=x/);
+    assert.equal(store(`sid=; Path=/; ${end}`), 'sid=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT');
+    assert.doesNotMatch(header(), /sid/);
+  }
+
+  // One that turns HttpOnly is taken away from the page
+  store('t=1; Path=/');
+  assert.equal(store('t=2; Path=/; HttpOnly'), 't=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  assert.match(header('/', ''), /t=2/);
+
+  // Not cookies, or not ours
+  for (const line of ['', 'nothing', '=x', 'a=1; Domain=example.com']) assert.equal(store(line), null);
+  assert.doesNotMatch(header(), /a=1/);
+  assert.equal(store('a=1; Domain=localhost; Path=/'), 'a=1; path=/');
+
+  const jars = new CookieJars(2);
+  jars.of('one').store('x=1; Path=/', '/');
+  jars.of('two');
+  assert.equal(jars.of('one').header('/'), 'x=1');
+  jars.of('three');
+  assert.equal(jars.of('one').header('/'), 'x=1');
+  assert.equal(jars.of('two').header('/'), '');
 });

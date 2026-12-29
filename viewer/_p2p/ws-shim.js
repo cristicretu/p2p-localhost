@@ -8,16 +8,42 @@
  */
 (() => {
   if (window.__p2pWsShimInstalled) return;
-  if (window.parent === window) return;
   window.__p2pWsShimInstalled = true;
+
+  const linkId = () => {
+    let shell = window;
+    while (!shell.__p2p && shell !== shell.parent) shell = shell.parent;
+    return shell.__p2p?.id;
+  };
 
   // When the browser restarts sw.js it forgets which link each page belongs to, and asks
   navigator.serviceWorker?.addEventListener('message', (ev) => {
     if (ev.data?.type !== 'REQUEST_BRIDGE_PORT') return;
-    let shell = window;
-    while (!shell.__p2p && shell !== shell.parent) shell = shell.parent;
-    if (shell.__p2p) ev.source.postMessage({ type: 'PAGE_OF', link: shell.__p2p.id });
+    const link = linkId();
+    if (link) ev.source.postMessage({ type: 'PAGE_OF', link });
   });
+
+  // Safari and Firefox don't tell sw.js which page a navigation comes from, so it hears it from us
+  const leavingFor = (url) => {
+    const to = url && new URL(url, document.baseURI);
+    if (to && to.origin !== window.location.origin) return;
+    navigator.serviceWorker?.controller?.postMessage({ type: 'LEAVING', link: linkId(), to: to?.pathname });
+  };
+  const attempt = (find) => (ev) => {
+    try {
+      const url = find(ev);
+      if (url) leavingFor(url);
+    } catch {}
+  };
+  window.addEventListener('click', attempt((ev) => ev.target.closest?.('a[href], area[href]')?.href), true);
+  window.addEventListener('submit', attempt((ev) => ev.submitter?.formAction || ev.target.getAttribute('action') || window.location.href), true);
+  if (window.navigation) {
+    window.navigation.addEventListener('navigate', attempt((ev) => !ev.hashChange && ev.destination.url));
+  } else {
+    window.addEventListener('beforeunload', () => leavingFor(null));
+  }
+
+  if (window.parent === window) return;
 
   const NativeWebSocket = window.WebSocket;
 
@@ -76,6 +102,7 @@
           type: '__p2p_ws_open',
           path: resolved.pathname + resolved.search,
           protocols: protoList,
+          cookies: document.cookie,
         },
         window.location.origin,
         [mc.port2]

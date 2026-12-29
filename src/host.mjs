@@ -28,6 +28,7 @@ import {
 } from '../viewer/_p2p/protocol.js';
 import { randomToken, compressJson, decompressJson, toBase64Url } from '../viewer/_p2p/crypto.js';
 import { connectSignaling } from '../viewer/_p2p/signaling.js';
+import { CookieJar, CookieJars } from './cookies.mjs';
 
 const { PeerConnection, setSctpSettings, cleanup } = ndc;
 
@@ -111,6 +112,7 @@ class PeerTunnelSession {
     targetPort,
     httpAgent,
     chunkSizeCap,
+    cookieJars = null,
     onLog,
     onClose,
   }) {
@@ -123,6 +125,9 @@ class PeerTunnelSession {
     this.chunkSizeCap = chunkSizeCap;
     this.onLog = onLog;
     this.onClose = onClose;
+
+    this.cookieJars = cookieJars;
+    this.cookies = new CookieJar(); // Until the guest says who they are
 
     this.closed = false;
     this.bulkDc = null; // Optional dedicated bulk DataChannel ('p2p-bulk') to eliminate HOL blocking
@@ -380,6 +385,13 @@ class PeerTunnelSession {
       case FrameType.PING:
         this.enqueueControl(encodeFrame(FrameType.PONG, 0, payload));
         break;
+      case FrameType.HELLO: {
+        const guest = decodeJsonPayload(payload)?.guest;
+        if (this.cookieJars && typeof guest === 'string' && guest.length >= 16 && guest.length <= 128) {
+          this.cookies = this.cookieJars.of(guest);
+        }
+        break;
+      }
       default:
         break;
     }
@@ -398,7 +410,7 @@ class PeerTunnelSession {
     if (Array.isArray(reqMeta.headers)) {
       for (const [rawKey, rawVal] of reqMeta.headers) {
         const key = String(rawKey).toLowerCase();
-        if (HOP_BY_HOP_HEADERS.has(key) || key === 'host' || key === 'accept-encoding') {
+        if (HOP_BY_HOP_HEADERS.has(key) || key === 'host' || key === 'cookie' || key === 'accept-encoding') {
           continue;
         }
         let val = String(rawVal);
@@ -415,6 +427,9 @@ class PeerTunnelSession {
 
     headers['host'] = `localhost:${this.targetPort}`;
     headers['accept-encoding'] = 'identity';
+    const useCookies = reqMeta.cookies !== false;
+    const cookie = useCookies && this.cookies.header(path, reqMeta.cookies);
+    if (cookie) headers['cookie'] = cookie;
 
     const stream = {
       req: null,
@@ -446,6 +461,7 @@ class PeerTunnelSession {
         stream.res = upstreamRes;
 
         const outHeaders = [];
+        const pageCookies = [];
         const rawHeaders = upstreamRes.rawHeaders || [];
         let contentLength = -1;
         let isEventStream = false;
@@ -457,7 +473,10 @@ class PeerTunnelSession {
           if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'x-frame-options') {
             continue;
           }
-          if (lower === 'content-length') {
+          if (lower === 'set-cookie') {
+            const forPage = useCookies && this.cookies.store(val, path);
+            if (forPage) pageCookies.push(forPage);
+          } else if (lower === 'content-length') {
             const parsed = Number(val);
             if (Number.isInteger(parsed) && parsed >= 0) contentLength = parsed;
             outHeaders.push([name, val]);
@@ -473,6 +492,9 @@ class PeerTunnelSession {
             outHeaders.push([name, val]);
           }
         }
+
+        // Ahead of the answer, so they are there when the page runs
+        if (pageCookies.length) this.enqueueControl(encodeJsonFrame(FrameType.SET_COOKIES, 0, pageCookies));
 
         const status = upstreamRes.statusCode || 200;
         const statusText = upstreamRes.statusMessage || '';
@@ -772,12 +794,15 @@ class PeerTunnelSession {
 
   handleWsOpen(streamId, meta) {
     const path = meta?.path || '/';
-    const protocols = Array.isArray(meta?.protocols) && meta.protocols.length ? meta.protocols : undefined;
+    const protocols = Array.isArray(meta?.protocols) ? meta.protocols : [];
+    const headers = { origin: `http://localhost:${this.targetPort}` };
+    const cookie = this.cookies.header(path, meta?.cookies);
+    if (cookie) headers.cookie = cookie;
     const url = `ws://${this.targetHost}:${this.targetPort}${path}`;
 
     let ws;
     try {
-      ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
+      ws = new WebSocket(url, { protocols, headers });
     } catch (err) {
       this.enqueueControl(
         encodeFrame(FrameType.WS_CLOSE, streamId, Buffer.from(err.message), Flags.FIN, 1006)
@@ -942,6 +967,7 @@ export async function startHost({
     keepAliveMsecs: 30000,
   });
 
+  const cookieJars = new CookieJars();
   const peers = new Map(); // peerId -> { pc, session, remoteSet, pendingCandidates }
   const earlyCandidates = new Map(); // peerId -> candidate[] arriving before offer
   let closed = false;
@@ -1060,6 +1086,7 @@ export async function startHost({
             targetPort,
             httpAgent,
             chunkSizeCap,
+            cookieJars,
             onLog,
             onClose: (id) => {
               peers.delete(id);

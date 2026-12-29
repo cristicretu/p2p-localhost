@@ -23,7 +23,8 @@ const textDecoder = new TextDecoder();
 const bridges = new Map(); // link -> MessagePort of its shell, the most recent last
 const pages = new Map(); // client id -> link
 const waiting = new Set(); // called when a bridge or a page turns up
-let asked = null; // the first time this worker had to ask who is there
+let answered = false; // whether this worker has asked who is there, and they had time to answer
+let leaving = []; // { link, to, at }: pages that said they are about to go somewhere
 let nextStreamId = 1;
 const activeStreams = new Map(); // streamId -> { port, resolveHead, rejectHead, controller, injectShim, shimInjected }
 
@@ -295,18 +296,31 @@ self.addEventListener('message', (event) => {
   } else if (data.type === 'PAGE_OF' && event.source) {
     pages.set(event.source.id, link);
     for (const check of [...waiting]) check();
+  } else if (data.type === 'LEAVING' && event.source) {
+    leaving.push({ link: data.link || pages.get(event.source.id), to: data.to, at: Date.now() });
+    for (const check of [...waiting]) check();
   }
 });
 
+/** The announcement (see ws-shim.js) that goes with a navigation, if there was one. */
+function announced(event) {
+  const now = Date.now();
+  const { pathname } = new URL(event.request.url);
+  leaving = leaving.filter((l) => now - l.at < 3000);
+  return leaving.findLast((l) => l.to === pathname) || leaving.findLast((l) => !l.to);
+}
+
 /**
- * Which link a request belongs to. A page's requests carry its client id, and so does the navigation that leaves it,
- * which is how the next page inherits the link. The very first page has no predecessor: the shell puts its id in the
- * referrer for that one.
+ * Which link a request belongs to. A page's requests carry its client id, and in Chrome so does the navigation that
+ * leaves it, which is how the next page inherits the link. Safari and Firefox don't say where a navigation comes from,
+ * so pages announce theirs. The very first page has no predecessor: the shell puts its id in the referrer for that one.
  */
 function linkOf(event) {
-  let link = pages.get(event.clientId);
-  if (!link && event.request.mode === 'navigate' && event.request.referrer) {
-    link = new URL(event.request.referrer).searchParams.get('p2p');
+  let link = pages.get(event.clientId) || pages.get(event.resultingClientId);
+  if (!link && event.request.mode === 'navigate') {
+    if (event.request.referrer) link = new URL(event.request.referrer).searchParams.get('p2p');
+    if (!event.clientId) link ||= announced(event)?.link; // Otherwise the page itself will tell, see askWindows
+    leaving = leaving.filter((l) => l.link !== link);
   }
   if (link && event.resultingClientId) pages.set(event.resultingClientId, link);
   return link;
@@ -320,12 +334,16 @@ async function askWindows() {
 
 /** For when the bridge isn't at hand: the browser restarted this worker, or the page is one we can't place. */
 async function findBridge(event) {
+  // Unknown, such as a request from a Web Worker. With one link open there is no doubt; otherwise the newest is the
+  // best guess, once everyone had a moment to answer.
+  let guess = answered && (bridges.size === 1 || event.request.mode !== 'navigate');
   const find = () => {
-    const link = linkOf(event);
-    if (link) return bridges.get(link);
-    // Unknown, such as a request from a Web Worker. With one link open there is no doubt; otherwise the newest is the
-    // best guess, once everyone had a moment to answer.
-    return asked === 'answered' ? [...bridges.values()].at(-1) : null;
+    let link = linkOf(event);
+    if (!link && guess) {
+      link = [...bridges.keys()].at(-1);
+      if (link && event.resultingClientId) pages.set(event.resultingClientId, link); // Its next requests go there too
+    }
+    return bridges.get(link);
   };
   const now = find();
   if (now) return now;
@@ -344,17 +362,25 @@ async function findBridge(event) {
     }, 3000);
     waiting.add(check);
     askWindows();
-    if (!asked) {
-      asked = 'waiting';
-      setTimeout(() => {
-        asked = 'answered';
-        for (const c of [...waiting]) c();
-      }, 250);
-    }
+    setTimeout(() => {
+      answered = guess = true;
+      if (waiting.has(check)) check();
+    }, 250);
   });
 }
 
-function sendRequestOverPort(port, request, url, method, bodyBuf) {
+/**
+ * A form that another website sends here comes without the guest's cookies, as with SameSite=Lax, or that website could
+ * act for them. A page may hide where it came from, so then we look whether it is one of ours.
+ */
+async function isFromElsewhere({ request, clientId }, ours) {
+  if (request.mode !== 'navigate') return false;
+  const from = request.headers.get('origin');
+  if (from && from !== 'null') return from !== self.location.origin;
+  return !ours && !(clientId && (await self.clients.get(clientId)));
+}
+
+function sendRequestOverPort(port, request, url, method, bodyBuf, fromElsewhere = false) {
   const streamId = nextStreamId++;
   const headers = [];
   for (const [k, v] of request.headers.entries()) {
@@ -385,6 +411,8 @@ function sendRequestOverPort(port, request, url, method, bodyBuf) {
     url: url.pathname + url.search,
     origin: url.origin,
     headers,
+    credentials: request.credentials !== 'omit',
+    fromElsewhere,
     body: bodyBuf,
   };
 
@@ -401,6 +429,7 @@ function proxyFetch(event, url) {
   const { request } = event;
   const method = request.method.toUpperCase();
   // Synchronous fast-path for GET/HEAD when the bridge is already attached (zero microtask hops)
+  const ours = method === 'POST' && request.mode === 'navigate' && !!announced(event)?.to;
   const attached = bridges.get(linkOf(event));
   if (attached && (method === 'GET' || method === 'HEAD')) {
     return sendRequestOverPort(attached, request, url, method, null);
@@ -419,7 +448,9 @@ function proxyFetch(event, url) {
     }
 
     let bodyBuf = null;
+    let fromElsewhere = false;
     if (method !== 'GET' && method !== 'HEAD') {
+      fromElsewhere = await isFromElsewhere(event, ours);
       try {
         const ab = await request.arrayBuffer();
         if (ab.byteLength > 0) bodyBuf = ab;
@@ -428,7 +459,7 @@ function proxyFetch(event, url) {
       }
     }
 
-    return sendRequestOverPort(port, request, url, method, bodyBuf);
+    return sendRequestOverPort(port, request, url, method, bodyBuf, fromElsewhere);
   })();
 }
 
