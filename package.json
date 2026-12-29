@@ -1,7 +1,7 @@
 {
   "name": "p2p-localhost",
   "version": "0.1.0",
-  "description": "Zero-server localhost tunnel over WebRTC DataChannel and browser Service Worker",
+  "description": "Zero-server localhost tunnel over WebRTC DataChannels and a browser Service Worker reverse proxy",
   "type": "module",
   "author": "Cristian Cretu",
   "license": "MIT",
@@ -17,15 +17,23 @@
     "bin",
     "src",
     "viewer",
+    "SKILL.md",
+    "llms.txt",
     "README.md",
     "LICENSE"
   ],
   "bin": {
-    "p2p-localhost": "./bin/p2p-localhost.mjs"
+    "p2p-localhost": "bin/p2p-localhost.mjs"
   },
   "exports": {
-    ".": "./src/host.mjs",
-    "./protocol": "./viewer/_p2p/protocol.js"
+    ".": {
+      "types": "./src/host.d.ts",
+      "import": "./src/host.mjs"
+    },
+    "./protocol": {
+      "types": "./viewer/_p2p/protocol.d.ts",
+      "import": "./viewer/_p2p/protocol.js"
+    }
   },
   "scripts": {
     "start": "node bin/p2p-localhost.mjs",
@@ -42,7 +50,11 @@
     "tunnel",
     "p2p",
     "ngrok",
-    "datachannel"
+    "ngrok-alternative",
+    "datachannel",
+    "reverse-proxy",
+    "zero-server",
+    "peer-to-peer"
   ],
   "engines": {
     "node": ">=22.0.0"

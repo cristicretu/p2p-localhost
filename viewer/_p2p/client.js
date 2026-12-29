@@ -18,7 +18,7 @@ import {
   encodePingPayload,
   decodePingPayload,
 } from './protocol.js';
-import { randomToken, compressJson, decompressJson } from './crypto.js';
+import { randomToken, compressJson, decompressJson, fromBase64Url } from './crypto.js';
 import { connectSignaling } from './signaling.js';
 
 const DEFAULT_ICE_SERVERS = [
@@ -56,11 +56,20 @@ function parseHashConfig() {
     return { mode: 'manual', offerCode: params.get('m') };
   }
   if (params.has('r') && params.has('k')) {
+    let turn = null;
+    if (params.has('t')) {
+      try {
+        turn = JSON.parse(new TextDecoder().decode(fromBase64Url(params.get('t'))));
+      } catch {
+        turn = null;
+      }
+    }
     return {
       mode: 'auto',
       room: params.get('r'),
       key: params.get('k'),
       signalUrl: params.get('s') || null,
+      turn,
     };
   }
   return { mode: 'empty' };
@@ -588,15 +597,17 @@ class TunnelClient {
     }, 15000);
   }
 
-  async connectAuto({ room, key, signalUrl }) {
+  async connectAuto({ room, key, signalUrl, turn }) {
     const peerId = randomToken(8);
     setStatus('Exchanging encrypted handshake...');
 
     const isLocalSignal =
       typeof signalUrl === 'string' && /^ws:\/\/(localhost|127\.0\.0\.1)\b/i.test(signalUrl);
-    const pc = new RTCPeerConnection({
-      iceServers: isLocalSignal ? [] : DEFAULT_ICE_SERVERS,
-    });
+    const iceServers = isLocalSignal ? [] : [...DEFAULT_ICE_SERVERS];
+    if (turn && turn.urls) {
+      iceServers.push(turn);
+    }
+    const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
 
     const dc = pc.createDataChannel('p2p-localhost', { ordered: true });

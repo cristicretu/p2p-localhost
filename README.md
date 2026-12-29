@@ -1,12 +1,14 @@
 # p2p-localhost
 
-Share a local dev server (`localhost:3000`) directly to another browser over a WebRTC DataChannel and a browser Service Worker. No tunnel server sees your HTTP bytes, no account, and no bandwidth cap.
+[![CI](https://github.com/cristicretu/p2p-localhost/actions/workflows/ci.yml/badge.svg)](https://github.com/cristicretu/p2p-localhost/actions/workflows/ci.yml)
+
+Share a local dev server (`localhost:3000`) directly to another browser over WebRTC DataChannels and a browser Service Worker. No tunnel server sees your HTTP bytes, no account, and no bandwidth cap.
 
 ## How it works
 
 ```
 Browser tab (static viewer origin)
-  ├── index.html + _p2p/client.js   Holds RTCPeerConnection + RTCDataChannel
+  ├── index.html + _p2p/client.js   Holds RTCPeerConnection + ctrl/bulk DataChannels
   ├── sw.js                         Intercepts every same-origin fetch() as a reverse proxy
   └── <iframe src="/">              Renders the proxied app full-bleed
          │
@@ -17,9 +19,21 @@ Local CLI (Node 22+ / libdatachannel)
 ```
 
 1. The local CLI prints a share URL whose fragment (`#r=...&k=...`) holds an ephemeral room ID and 256-bit AES-GCM key. URL fragments are never sent to static hosts.
-2. Host and browser exchange ~3 KB of AES-256-GCM encrypted WebRTC SDP/ICE messages via public MQTT-over-WSS relays (HiveMQ, EMQX, and Mosquitto raced in parallel) or completely offline via `--manual` copy/paste SDP. Once the DataChannel opens, signaling disconnects.
-3. The viewer registers `sw.js` at scope `/`, attaches a `MessageChannel` bridge, and mounts `<iframe src="/">` full-bleed. Every `fetch` (HTML, CSS, JS, images, `POST`/`PUT`/`DELETE`, redirects, SSE `ReadableStream`, large binary files) is multiplexed over the DataChannel to `127.0.0.1:<port>` and streamed back to the browser.
-4. For `text/html` documents, `sw.js` injects `/_p2p/ws-shim.js` (byte-safe splice after `<head>`) so same-origin WebSockets tunnel over the same DataChannel.
+2. Host and browser exchange ~4 KB of AES-256-GCM encrypted WebRTC SDP/ICE messages via public MQTT-over-WSS relays (HiveMQ, EMQX, and Mosquitto raced in parallel) or completely offline via `--manual` copy/paste SDP. Once the DataChannels open, signaling disconnects.
+3. The viewer registers `sw.js` at scope `/`, attaches a `MessageChannel` bridge, and mounts `<iframe src="/">` full-bleed. Every `fetch` (HTML, CSS, JS, images, `POST`/`PUT`/`DELETE`, redirects, SSE `ReadableStream`, large binary files) is multiplexed over the DataChannels to `127.0.0.1:<port>` and streamed back to the browser.
+4. For `text/html` documents, `sw.js` injects `/_p2p/ws-shim.js` (byte-safe splice after `<head>`) so same-origin WebSockets tunnel over the control DataChannel.
+
+## Comparison
+
+| Feature | p2p-localhost | ngrok | cloudflared | localtunnel |
+| --- | --- | --- | --- | --- |
+| HTTP bytes touch a relay server | **No (0 B)** | Yes | Yes | Yes |
+| Account or API token required | **No** | Yes | Optional | No |
+| Bandwidth cap | **None (P2P)** | Plan-limited | Fair use | Shared relay |
+| End-to-end encryption | **DTLS + AES-256-GCM SDP** | Terminated at edge | Terminated at edge | Terminated at relay |
+| Works completely offline / LAN | **Yes (`--manual`)** | No | No | No |
+| Works behind symmetric NAT | Needs `--turn` | Yes | Yes | Yes |
+| Supports raw curl / webhooks | No (browser SW) | Yes | Yes | Yes |
 
 ## Setup (host your own static viewer once, $0)
 
@@ -57,20 +71,52 @@ Requires Node 22+.
 
 ```bash
 # Share localhost:3000 using P2P_LOCALHOST_VIEWER
+npx p2p-localhost 3000
+
+# Or run directly from GitHub before npm publish
 npx github:cristicretu/p2p-localhost 3000
 
-# Or pass your viewer URL explicitly
-npx github:cristicretu/p2p-localhost 3000 --viewer https://my-p2p-viewer.pages.dev/
+# Pass your viewer URL explicitly
+npx p2p-localhost 3000 --viewer https://my-p2p-viewer.pages.dev/
 
-# Local-only test (serves viewer/ on http://localhost:4173 if no viewer URL is set)
-npx github:cristicretu/p2p-localhost 3000
+# Optional TURN fallback for symmetric NATs / strict corporate firewalls (DTLS still E2E-encrypts bytes)
+npx p2p-localhost 3000 --turn turn:turn.example.com:3478 --turn-user <user> --turn-pass <pass>
 
 # 100% offline / airgapped LAN mode (zero external signaling or STUN servers)
-npx github:cristicretu/p2p-localhost 3000 --manual
+npx p2p-localhost 3000 --manual
 
 # Try the built-in demo server
 npm run demo
 ```
+
+Environment variables: `P2P_LOCALHOST_VIEWER`, `P2P_LOCALHOST_TURN_URL`, `P2P_LOCALHOST_TURN_USER`, `P2P_LOCALHOST_TURN_PASS`.
+
+## Programmatic API
+
+```js
+import { startHost, cleanupWebRtc } from 'p2p-localhost';
+
+const host = await startHost({
+  targetHost: '127.0.0.1',
+  targetPort: 3000,
+});
+
+console.log(host.buildShareUrl('https://my-p2p-viewer.pages.dev/'));
+
+// On shutdown:
+host.close();
+cleanupWebRtc();
+```
+
+## Agent Skill & LLM Docs
+
+Install the bundled [SKILL.md](./SKILL.md) for Claude Code, Cursor, Codex, and other agent tools:
+
+```bash
+npx skills add cristicretu/p2p-localhost
+```
+
+Machine-readable reference for agents: [llms.txt](./llms.txt).
 
 ## Measured performance
 
@@ -92,13 +138,14 @@ Raw Chromium `dcsctp` <-> `libdatachannel` DTLS+SCTP loopback ceiling measured 4
 
 ```bash
 npm test       # Unit tests + real Chromium E2E (local signal, multi-peer + 502, manual zero-relay, public MQTT-WSS)
-npm run bench  # End-to-end latency and 10 MiB throughput benchmark
+npm run bench  # End-to-end latency, mixed-load fairness, and 10 MiB throughput benchmark
 ```
 
 ## Known limitations
 
-- **Symmetric NAT / strict corporate firewalls**: Without a TURN relay, direct WebRTC ICE fails when both peers sit behind symmetric NATs or UDP-blocking firewalls.
-- **HTTPS requirement for Service Workers**: Browsers only allow Service Workers on `https://` origins (plus `http://localhost` / `http://127.0.0.1`). Remote sharing requires hosting the static `viewer/` folder on any HTTPS static host.
+- **Symmetric NAT / strict corporate firewalls**: Without a TURN relay, direct WebRTC ICE fails when both peers sit behind symmetric NATs or UDP-blocking firewalls. Pass `--turn` with your own TURN credentials for automatic fallback.
+- **Browser-only (not for raw `curl` / webhook receivers)**: Because the reverse proxy runs in a browser Service Worker, non-browser HTTP clients cannot open the share URL.
+- **HTTPS requirement for Service Workers**: Browsers only allow Service Workers on `https://` origins (plus `http://localhost` / `http://127.0.0.1`). Remote sharing requires hosting the static `viewer/` folder on a root-scope HTTPS static host.
 - **HttpOnly `Set-Cookie` headers**: Per the Fetch specification, synthetic `new Response()` objects constructed inside a Service Worker cannot set `Set-Cookie` headers (`Authorization` headers, `localStorage`, `sessionStorage`, and `document.cookie` work normally).
-- **WebSockets & HMR**: Same-origin WebSockets work through the injected `/_p2p/ws-shim.js` script on HTML documents (including Vite/Next dev sockets that target the page's own origin). Apps that hardcode `ws://localhost:<port>` instead of `location.host`, or enforce strict CSP blocking `script-src 'self'` on `/_p2p/ws-shim.js`, will need the app's WS URL configured to use `location.host`.
-- **Iframe embedding**: The proxied app renders inside a full-bleed same-origin `<iframe>` so the parent window can keep the `RTCPeerConnection` alive across full page navigations. The host strips `X-Frame-Options` and CSP `frame-ancestors`; apps that explicitly break out via `window.top.location` may trigger a reload of the shell.
+- **WebSockets & HMR**: Same-origin WebSockets work through the injected `/_p2p/ws-shim.js` script on HTML documents (including Vite/Next dev sockets targeting `location.host`). Apps that hardcode `ws://localhost:<port>` or enforce strict CSP blocking `script-src 'self'` will bypass or block the shim.
+- **Iframe embedding**: The proxied app renders inside a full-bleed same-origin `<iframe>` so the parent window keeps the `RTCPeerConnection` alive across full page navigations. The host strips `X-Frame-Options` and CSP `frame-ancestors`; apps that explicitly break out via `window.top.location` reload the shell.

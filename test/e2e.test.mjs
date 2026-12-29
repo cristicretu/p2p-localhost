@@ -27,24 +27,38 @@ import { startStaticViewerServer } from '../src/static-viewer.mjs';
 import { startHost, startManualHost, cleanupWebRtc } from '../src/host.mjs';
 
 export function findChromiumExecutable() {
+  try {
+    const pwDefault = chromium.executablePath();
+    if (pwDefault && fs.existsSync(pwDefault)) return pwDefault;
+  } catch {}
+
   const candidates = [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
   ];
-  // Also scan Playwright cache for chromium / chromium_headless_shell
-  const pwCache = path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
-  if (fs.existsSync(pwCache)) {
+
+  // Scan Playwright cache across macOS and Linux
+  const cacheDirs = [
+    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+  ];
+  for (const pwCache of cacheDirs) {
+    if (!fs.existsSync(pwCache)) continue;
     for (const entry of fs.readdirSync(pwCache).sort().reverse()) {
-      if (entry.startsWith('chromium')) {
-        const sub = path.join(pwCache, entry);
-        for (const rel of [
-          'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-          'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-          'chrome-headless-shell-mac-arm64/chrome-headless-shell',
-        ]) {
-          const full = path.join(sub, rel);
-          if (fs.existsSync(full)) candidates.push(full);
-        }
+      if (!entry.startsWith('chromium')) continue;
+      const sub = path.join(pwCache, entry);
+      for (const rel of [
+        'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+        'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+        'chrome-headless-shell-mac-arm64/chrome-headless-shell',
+        'chrome-linux/chrome',
+        'chrome-headless-shell-linux64/chrome-headless-shell',
+      ]) {
+        const full = path.join(sub, rel);
+        if (fs.existsSync(full)) candidates.push(full);
       }
     }
   }

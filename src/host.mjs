@@ -26,7 +26,7 @@ import {
   decodeFullPayload,
   computeChunkSize,
 } from '../viewer/_p2p/protocol.js';
-import { randomToken, compressJson, decompressJson } from '../viewer/_p2p/crypto.js';
+import { randomToken, compressJson, decompressJson, toBase64Url } from '../viewer/_p2p/crypto.js';
 import { connectSignaling } from '../viewer/_p2p/signaling.js';
 
 const { PeerConnection, setSctpSettings, cleanup } = ndc;
@@ -892,6 +892,28 @@ class PeerTunnelSession {
   }
 }
 
+function buildTurnIceServer(turn) {
+  if (!turn || !turn.urls) return null;
+  const raw = Array.isArray(turn.urls) ? turn.urls[0] : turn.urls;
+  try {
+    const normalized = String(raw).replace(/^turns?:/i, (m) =>
+      m.toLowerCase() === 'turns:' ? 'https:' : 'http:'
+    );
+    const u = new URL(normalized);
+    const isTls = /^turns:/i.test(raw);
+    const isTcp = u.searchParams.get('transport') === 'tcp';
+    return {
+      hostname: u.hostname,
+      port: Number(u.port || (isTls ? 5349 : 3478)),
+      username: turn.username || decodeURIComponent(u.username || ''),
+      password: turn.credential || decodeURIComponent(u.password || ''),
+      relayType: isTls ? 'TurnTls' : isTcp ? 'TurnTcp' : 'TurnUdp',
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Start a multi-peer p2p-localhost host using encrypted signaling (public MQTT-WSS or custom WS).
  */
@@ -902,12 +924,17 @@ export async function startHost({
   key = randomToken(32),
   signalUrl = null,
   iceServers = DEFAULT_ICE_SERVERS,
+  turn = null,
   chunkSizeCap = 131072,
   onLog = null,
   onPeerConnect = () => {},
   onPeerDisconnect = () => {},
 }) {
   configureNativeWebRtc();
+
+  const resolvedIceServers = [...iceServers];
+  const hostTurn = buildTurnIceServer(turn);
+  if (hostTurn) resolvedIceServers.push(hostTurn);
 
   const httpAgent = new http.Agent({
     keepAlive: true,
@@ -964,7 +991,7 @@ export async function startHost({
     }
 
     const pc = new PeerConnection(`host-${peerId}`, {
-      iceServers,
+      iceServers: resolvedIceServers,
       enableIceTcp: true,
       maxMessageSize: 262144,
     });
@@ -1103,6 +1130,10 @@ export async function startHost({
       const base = viewerBaseUrl.replace(/#.*$/, '');
       const params = new URLSearchParams({ r: room, k: key });
       if (signalUrl) params.set('s', signalUrl);
+      if (turn && turn.urls) {
+        const turnBytes = new TextEncoder().encode(JSON.stringify(turn));
+        params.set('t', toBase64Url(turnBytes));
+      }
       return `${base}#${params.toString()}`;
     },
     close() {

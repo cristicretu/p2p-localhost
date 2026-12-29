@@ -1,0 +1,53 @@
+# p2p-localhost
+
+> Zero-server localhost tunnel over WebRTC DataChannels and a browser Service Worker reverse proxy.
+
+Repository: https://github.com/cristicretu/p2p-localhost
+Runtime: Node.js >= 22.0.0 (native `node-datachannel` / libdatachannel + standard Web APIs)
+License: MIT
+
+## Overview
+
+`p2p-localhost` exposes a local HTTP/1.1 + WebSocket server (`127.0.0.1:<port>`) directly to remote browsers with zero central HTTP tunnel server. A static ~20 KB viewer shell (`viewer/`) registers `sw.js` at scope `/`, establishes dual DTLS-encrypted WebRTC DataChannels (`p2p-localhost` for control/small/WS frames, `p2p-bulk` for streaming bodies), and proxies every same-origin `fetch` and `WebSocket` directly to the host CLI.
+
+## CLI
+
+```
+p2p-localhost <port> [options]
+```
+
+Flags:
+- `--viewer <url>`: Root-scope static HTTPS viewer URL (env: `P2P_LOCALHOST_VIEWER`). Defaults to local `http://localhost:4173`.
+- `--viewer-port <n>`: Local static viewer port (default: `4173`).
+- `--host <addr>`: Local upstream host (default: `127.0.0.1`).
+- `--signal <ws-url>`: Custom WebSocket signaling URL (default: public MQTT-over-WSS brokers with AES-256-GCM encrypted SDP).
+- `--local-signal`: Use built-in local WebSocket signaling on the local static viewer.
+- `--turn <url>`: Optional TURN server URL for symmetric NAT fallback (env: `P2P_LOCALHOST_TURN_URL`).
+- `--turn-user <user>`: Optional TURN username (env: `P2P_LOCALHOST_TURN_USER`).
+- `--turn-pass <pass>`: Optional TURN credential (env: `P2P_LOCALHOST_TURN_PASS`).
+- `--manual`: Offline copy/paste deflate-raw SDP handshake (zero external signaling or STUN).
+- `-q, --quiet`: Suppress per-request access logs.
+- `-v, --version`: Print package version.
+
+## Programmatic API
+
+- `import { startHost, startManualHost, cleanupWebRtc, rewriteLocationHeader, sanitizeCspForIframe } from 'p2p-localhost'`
+- `import { FrameType, Flags, encodeFrame, encodeJsonFrame, encodeFullFrame, decodeFrame, decodeJsonPayload, decodeFullPayload } from 'p2p-localhost/protocol'`
+
+## Wire Protocol
+
+8-byte big-endian header (`type: u8, flags: u8, meta: u16, streamId: u32`) over SCTP message boundaries:
+- `0x01 REQ_HEAD`, `0x02 REQ_BODY`, `0x03 REQ_ABORT`, `0x04 REQ_FULL`
+- `0x11 RES_HEAD`, `0x12 RES_BODY`, `0x13 RES_ERROR`, `0x14 RES_FULL`
+- `0x20 WS_OPEN`, `0x21 WS_OPENED`, `0x22 WS_MSG`, `0x23 WS_CLOSE`
+- `0x30 PING`, `0x31 PONG`, `0x32 HELLO`
+
+## Self-Hosting Viewer Requirement
+
+Deploy `viewer/` to a root-scope HTTPS origin (Cloudflare Pages, Vercel, Netlify, or GitHub Pages custom domain). Do not deploy under a subpath (`/repo/`) because browsers cap Service Worker scope to the subpath when `Service-Worker-Allowed: /` is absent.
+
+## Docs
+
+- [README.md](./README.md): Architecture, self-hosting commands, comparison table, benchmarks, limitations.
+- [SKILL.md](./SKILL.md): Agent skill instructions (`npx skills add cristicretu/p2p-localhost`).
+- [RELEASING.md](./RELEASING.md): Release and npm publishing workflow.

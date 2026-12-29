@@ -12,9 +12,14 @@
  *   p2p-localhost 3000 --local-signal
  */
 
+import fs from 'node:fs';
 import readline from 'node:readline';
 import { startHost, startManualHost } from '../src/host.mjs';
 import { startStaticViewerServer } from '../src/static-viewer.mjs';
+
+const PKG_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 function parseArgs(argv) {
   const opts = {
@@ -25,8 +30,12 @@ function parseArgs(argv) {
     viewerPort: 4173,
     signalUrl: null,
     localSignal: false,
+    turnUrl: process.env.P2P_LOCALHOST_TURN_URL || null,
+    turnUser: process.env.P2P_LOCALHOST_TURN_USER || null,
+    turnPass: process.env.P2P_LOCALHOST_TURN_PASS || null,
     manual: false,
     quiet: false,
+    version: false,
     help: false,
   };
 
@@ -34,6 +43,8 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '-h' || a === '--help') {
       opts.help = true;
+    } else if (a === '-v' || a === '--version') {
+      opts.version = true;
     } else if (a === '--manual') {
       opts.manual = true;
     } else if (a === '--local-viewer') {
@@ -51,6 +62,12 @@ function parseArgs(argv) {
       opts.viewerPort = Number(argv[++i]);
     } else if (a === '--signal' && argv[i + 1]) {
       opts.signalUrl = argv[++i];
+    } else if (a === '--turn' && argv[i + 1]) {
+      opts.turnUrl = argv[++i];
+    } else if (a === '--turn-user' && argv[i + 1]) {
+      opts.turnUser = argv[++i];
+    } else if (a === '--turn-pass' && argv[i + 1]) {
+      opts.turnPass = argv[++i];
     } else if (/^\d+$/.test(a) && opts.port === null) {
       opts.port = Number(a);
     }
@@ -71,14 +88,22 @@ Options:
   --host <addr>        Local target hostname (default: 127.0.0.1)
   --signal <ws-url>    Custom WebSocket signaling URL (default: public MQTT-over-WSS)
   --local-signal       Use built-in local WebSocket signaling on the static viewer (offline test)
+  --turn <url>         Optional TURN server URL for symmetric NAT fallback (or P2P_LOCALHOST_TURN_URL)
+  --turn-user <user>   Optional TURN username (or P2P_LOCALHOST_TURN_USER)
+  --turn-pass <pass>   Optional TURN credential (or P2P_LOCALHOST_TURN_PASS)
   --manual             Zero-relay copy/paste SDP mode (works completely offline / airgapped LAN)
   -q, --quiet          Suppress per-request access logs
+  -v, --version        Show version
   -h, --help           Show this help
 `);
 }
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.version) {
+    console.log(PKG_VERSION);
+    process.exit(0);
+  }
   if (opts.help || !opts.port || Number.isNaN(opts.port)) {
     printHelp();
     process.exit(opts.help ? 0 : 1);
@@ -132,10 +157,19 @@ async function main() {
   }
 
   const signalUrl = opts.signalUrl || (staticViewer?.signalUrl ?? null);
+  const turn = opts.turnUrl
+    ? {
+        urls: opts.turnUrl,
+        ...(opts.turnUser ? { username: opts.turnUser } : {}),
+        ...(opts.turnPass ? { credential: opts.turnPass } : {}),
+      }
+    : null;
+
   const host = await startHost({
     targetHost: opts.targetHost,
     targetPort: opts.port,
     signalUrl,
+    turn,
     onLog: log,
     onPeerConnect: (id, info) => {
       const pairStr = info.candidatePair
