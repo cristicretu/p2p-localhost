@@ -154,9 +154,15 @@ npm run bench  # End-to-end latency, mixed-load fairness, and 10 MiB throughput 
 
 ## Curly Stack
 
-p2p-localhost is one of five small dev tools that all live on localhost. These are the others:
+p2p-localhost is one of the five small dev tools in [Curly Stack](https://stack.cretu.dev). These are the others:
 
 <a href="https://github.com/cristicretu/wt-host"><img src="https://raw.githubusercontent.com/cristicretu/wt-host/main/.github/figure.webp" alt="wt-host" width="150"></a>
 <a href="https://github.com/cristicretu/gh-mount"><img src="https://raw.githubusercontent.com/cristicretu/gh-mount/main/.github/figure.webp" alt="gh-mount" width="150"></a>
 <a href="https://github.com/cristicretu/npm-mount"><img src="https://raw.githubusercontent.com/cristicretu/npm-mount/main/.github/figure.webp" alt="npm-mount" width="150"></a>
 <a href="https://github.com/cristicretu/tab-fs"><img src="https://raw.githubusercontent.com/cristicretu/tab-fs/main/.github/figure.webp" alt="tab-fs" width="150"></a>
+
+To install all five:
+
+```bash
+curl -fsSL https://stack.cretu.dev/install.sh | sh
+```
