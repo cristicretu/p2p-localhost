@@ -1,3 +1,5 @@
+<img src=".github/header.webp" alt="p2p-localhost. Show someone your localhost." width="100%">
+
 # p2p-localhost
 
 [![CI](https://github.com/cristicretu/p2p-localhost/actions/workflows/ci.yml/badge.svg)](https://github.com/cristicretu/p2p-localhost/actions/workflows/ci.yml)
@@ -149,3 +151,12 @@ npm run bench  # End-to-end latency, mixed-load fairness, and 10 MiB throughput 
 - **Cookies**: Sign-ins work, including `HttpOnly` cookies. A Service Worker can't read or set those, so the host keeps them in memory, separately for every guest, until you stop it. `document.cookie` and `localStorage` live in the guest's browser under the viewer's address, so links opened in the same browser share them, as ports on `localhost` do. A viewer from before 0.1.2 also gets signed in, but a reload signs it out: upload the `viewer/` folder again.
 - **WebSockets & HMR**: Same-origin WebSockets work through the injected `/_p2p/ws-shim.js` script on HTML documents (including Vite/Next dev sockets targeting `location.host`). Apps that hardcode `ws://localhost:<port>` or enforce strict CSP blocking `script-src 'self'` will bypass or block the shim.
 - **Iframe embedding**: The proxied app renders inside a full-bleed same-origin `<iframe>` so the parent window keeps the `RTCPeerConnection` alive across full page navigations. The host strips `X-Frame-Options` and CSP `frame-ancestors`; apps that explicitly break out via `window.top.location` reload the shell.
+
+## Curly Stack
+
+p2p-localhost is one of five small dev tools that all live on localhost. These are the others:
+
+<a href="https://github.com/cristicretu/wt-host"><img src="https://raw.githubusercontent.com/cristicretu/wt-host/main/.github/figure.webp" alt="wt-host" width="150"></a>
+<a href="https://github.com/cristicretu/gh-mount"><img src="https://raw.githubusercontent.com/cristicretu/gh-mount/main/.github/figure.webp" alt="gh-mount" width="150"></a>
+<a href="https://github.com/cristicretu/npm-mount"><img src="https://raw.githubusercontent.com/cristicretu/npm-mount/main/.github/figure.webp" alt="npm-mount" width="150"></a>
+<a href="https://github.com/cristicretu/tab-fs"><img src="https://raw.githubusercontent.com/cristicretu/tab-fs/main/.github/figure.webp" alt="tab-fs" width="150"></a>
